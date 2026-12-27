@@ -73,13 +73,13 @@ stash --clear
 
 ## Database
 
-The database is stored at:
+The database is stored in the user's cache directory:
 
 ```text
-/home/letov/.cache/stash/clipboard.redb
+$XDG_CACHE_HOME/stash/clipboard.redb
 ```
 
-The path is defined by `DB_PATH` in `src/db.rs`.
+If `XDG_CACHE_HOME` is unset, not absolute, or empty, it falls back to `$HOME/.cache/stash/clipboard.redb`, and finally to the system temporary directory if neither variable is available. The path is resolved at runtime in `src/db.rs`.
 
 Entries contain:
 
