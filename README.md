@@ -85,7 +85,7 @@ Entries contain:
 
 ```rust
 pub struct Entry {
-    pub id: u16,
+    pub id: u64,
     pub kind: String,
     pub content: String,
     pub expires_at: u64,

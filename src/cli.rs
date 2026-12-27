@@ -5,7 +5,7 @@ pub enum Command {
     Watch,
     List,
     Get { start: usize, end: usize },
-    Delete { id: u16 },
+    Delete { id: u64 },
     Clear,
     Help,
 }
@@ -116,8 +116,8 @@ fn parse_index(name: &str, value: &str) -> Result<usize, Box<dyn Error>> {
     })
 }
 
-fn parse_id(value: &str) -> Result<u16, Box<dyn Error>> {
+fn parse_id(value: &str) -> Result<u64, Box<dyn Error>> {
     value
-        .parse::<u16>()
-        .map_err(|_| format!("invalid id value: '{value}' (expected an integer 0..=65535)").into())
+        .parse::<u64>()
+        .map_err(|_| format!("invalid id value: '{value}' (expected an unsigned integer)").into())
 }

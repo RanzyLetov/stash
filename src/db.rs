@@ -11,13 +11,33 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
-    pub id: u16,
+    pub id: u64,
     pub kind: String,
     pub content: String,
     pub expires_at: u64,
 }
 
-const ENTRIES: TableDefinition<u16, &[u8]> = TableDefinition::new("entries");
+#[derive(Debug, Serialize, Deserialize)]
+struct LegacyEntry {
+    id: u16,
+    kind: String,
+    content: String,
+    expires_at: u64,
+}
+
+impl From<LegacyEntry> for Entry {
+    fn from(entry: LegacyEntry) -> Self {
+        Self {
+            id: u64::from(entry.id),
+            kind: entry.kind,
+            content: entry.content,
+            expires_at: entry.expires_at,
+        }
+    }
+}
+
+const ENTRIES: TableDefinition<u64, &[u8]> = TableDefinition::new("entries");
+const LEGACY_ENTRIES: TableDefinition<u16, &[u8]> = TableDefinition::new("entries");
 
 const LIFETIME: u64 = 1209600; // 2 week
 
@@ -95,10 +115,60 @@ pub fn open_db(path: &Path) -> Result<Database, Box<dyn Error>> {
 
     // MultiWriter lets the watcher and CLI commands open the database concurrently;
     // redb serializes write transactions across processes.
-    Database::builder()
+    let db = Database::builder()
         .set_concurrency_mode(ConcurrencyMode::MultiWriter)
         .create(path)
-        .map_err(|e| db_open_error(path, e))
+        .map_err(|e| db_open_error(path, e))?;
+
+    migrate_legacy_entries(&db)?;
+    Ok(db)
+}
+
+/// Migrates databases created before entry IDs were widened from u16 to u64.
+fn migrate_legacy_entries(db: &Database) -> Result<(), Box<dyn Error>> {
+    let write_txn = db.begin_write()?;
+    let is_legacy = match write_txn.open_table(ENTRIES) {
+        Ok(_) => false,
+        Err(TableError::TableTypeMismatch(_)) => true,
+        Err(e) => return Err(e.into()),
+    };
+
+    if !is_legacy {
+        write_txn.abort()?;
+        return Ok(());
+    }
+
+    let entries: Vec<Entry> = {
+        let table = write_txn.open_table(LEGACY_ENTRIES)?;
+        let mut entries = Vec::new();
+        for item in table.iter()? {
+            let (_, value) = item?;
+            let legacy: LegacyEntry = postcard::from_bytes(value.value())?;
+            entries.push(legacy.into());
+        }
+        entries
+    };
+
+    write_txn.delete_table(LEGACY_ENTRIES)?;
+    {
+        let mut table = write_txn.open_table(ENTRIES)?;
+        for entry in entries {
+            let bytes = postcard::to_allocvec(&entry)?;
+            table.insert(entry.id, bytes.as_slice())?;
+        }
+    }
+
+    write_txn.commit()?;
+    Ok(())
+}
+
+fn has_legacy_entries(db: &ReadOnlyDatabase) -> Result<bool, Box<dyn Error>> {
+    let read_txn = db.begin_read()?;
+    match read_txn.open_table(ENTRIES) {
+        Ok(_) | Err(TableError::TableDoesNotExist(_)) => Ok(false),
+        Err(TableError::TableTypeMismatch(_)) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub fn open_db_read_only(path: &Path) -> Result<Option<ReadOnlyDatabase>, Box<dyn Error>> {
@@ -106,11 +176,23 @@ pub fn open_db_read_only(path: &Path) -> Result<Option<ReadOnlyDatabase>, Box<dy
         return Ok(None);
     }
 
-    Database::builder()
+    let db = Database::builder()
         .set_concurrency_mode(ConcurrencyMode::MultiWriter)
         .open_read_only(path)
-        .map(Some)
-        .map_err(|e| db_open_error(path, e))
+        .map_err(|e| db_open_error(path, e))?;
+
+    if has_legacy_entries(&db)? {
+        drop(db);
+        // Running the migration requires a writable handle.
+        drop(open_db(path)?);
+        return Database::builder()
+            .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+            .open_read_only(path)
+            .map(Some)
+            .map_err(|e| db_open_error(path, e));
+    }
+
+    Ok(Some(db))
 }
 
 fn get_timestamp() -> u64 {
@@ -120,7 +202,7 @@ fn get_timestamp() -> u64 {
         .as_secs()
 }
 
-fn next_entry_id(table: &Table<u16, &[u8]>) -> Result<u16, Box<dyn Error>> {
+fn next_entry_id(table: &Table<u64, &[u8]>) -> Result<u64, Box<dyn Error>> {
     let last_id = match table.last()? {
         Some((k, _)) => k.value(),
         None => 0,
@@ -128,7 +210,7 @@ fn next_entry_id(table: &Table<u16, &[u8]>) -> Result<u16, Box<dyn Error>> {
 
     last_id
         .checked_add(1)
-        .ok_or_else(|| "u16 id overflow: too many entries".into())
+        .ok_or_else(|| "u64 id overflow: too many entries".into())
 }
 
 /// Creates a redb entry if `content` differs from the latest saved entry.
@@ -212,7 +294,7 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
     Ok(stats)
 }
 
-pub fn delete_entry(db: &Database, id: u16) -> Result<bool, Box<dyn Error>> {
+pub fn delete_entry(db: &Database, id: u64) -> Result<bool, Box<dyn Error>> {
     let write_txn = db.begin_write()?;
     let existed = {
         let mut table = write_txn.open_table(ENTRIES)?;
@@ -232,7 +314,7 @@ pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
     let write_txn = db.begin_write()?;
     let ids = {
         let mut table = write_txn.open_table(ENTRIES)?;
-        let ids: Vec<u16> = table
+        let ids: Vec<u64> = table
             .iter()?
             .map(|item| item.map(|(key, _)| key.value()))
             .collect::<Result<_, _>>()?;
@@ -336,7 +418,7 @@ mod tests {
         write_txn.commit().unwrap();
     }
 
-    fn remaining_ids(db: &Database) -> Vec<u16> {
+    fn remaining_ids(db: &Database) -> Vec<u64> {
         let read_txn = db.begin_read().unwrap();
         let table = read_txn.open_table(ENTRIES).unwrap();
         table
@@ -346,7 +428,7 @@ mod tests {
             .collect()
     }
 
-    fn make_entry(id: u16, expires_at: u64) -> Entry {
+    fn make_entry(id: u64, expires_at: u64) -> Entry {
         Entry {
             id,
             kind: String::from("Text"),
@@ -400,6 +482,63 @@ mod tests {
         drop(read_txn);
         drop(reader);
         drop(watcher_db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn entry_ids_continue_past_u16_max() {
+        let path = temp_db_path("u64-ids");
+        let db = open_db(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        insert_entries(&db, &[make_entry(u64::from(u16::MAX), expires_at)]);
+
+        assert!(create_entry(&db, "after u16").unwrap());
+        assert_eq!(
+            remaining_ids(&db),
+            vec![u64::from(u16::MAX), u64::from(u16::MAX) + 1]
+        );
+
+        drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn migrates_legacy_u16_entries() {
+        let path = temp_db_path("legacy-migration");
+        {
+            let db = Database::create(&path).unwrap();
+            let write_txn = db.begin_write().unwrap();
+            {
+                let mut table = write_txn.open_table(LEGACY_ENTRIES).unwrap();
+                for id in [42u16, 1000] {
+                    let entry = LegacyEntry {
+                        id,
+                        kind: String::from("Text"),
+                        content: format!("legacy-{id}"),
+                        expires_at: 1234,
+                    };
+                    let bytes = postcard::to_allocvec(&entry).unwrap();
+                    table.insert(id, bytes.as_slice()).unwrap();
+                }
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let db = open_db(&path).unwrap();
+        assert_eq!(remaining_ids(&db), vec![42, 1000]);
+
+        let read_txn = db.begin_read().unwrap();
+        let table = read_txn.open_table(ENTRIES).unwrap();
+        let value = table.get(42).unwrap().unwrap();
+        let entry: Entry = postcard::from_bytes(value.value()).unwrap();
+        assert_eq!(entry.id, 42);
+        assert_eq!(entry.content, "legacy-42");
+        assert_eq!(entry.expires_at, 1234);
+
+        drop(value);
+        drop(table);
+        drop(read_txn);
+        drop(db);
         let _ = fs::remove_file(path);
     }
 
