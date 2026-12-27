@@ -348,33 +348,24 @@ fn preview_oneline(content: &str) -> String {
     }
 }
 
-/// Loads all entries in the order displayed by `--list`: newest first.
-fn load_entries_newest_first(db: &ReadOnlyDatabase) -> Result<Vec<Entry>, Box<dyn Error>> {
+/// Prints all entries newest first and returns how many were printed.
+pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
     let read_txn = db.begin_read()?;
     let table = match read_txn.open_table(ENTRIES) {
         Ok(table) => table,
-        Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(TableError::TableDoesNotExist(_)) => return Ok(0),
         Err(e) => return Err(e.into()),
     };
 
-    let mut entries = Vec::new();
-    for item in table.iter()? {
+    let mut count = 0;
+    for item in table.iter()?.rev() {
         let (_, value) = item?;
-        entries.push(postcard::from_bytes::<Entry>(value.value())?);
-    }
-    entries.reverse();
-
-    Ok(entries)
-}
-
-pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
-    let entries = load_entries_newest_first(db)?;
-
-    for entry in &entries {
+        let entry: Entry = postcard::from_bytes(value.value())?;
         println!("{}\t{}", entry.id, preview_oneline(&entry.content));
+        count += 1;
     }
 
-    Ok(entries.len())
+    Ok(count)
 }
 
 /// Prints entries by indices in the half-open range [start, end) (start included,
@@ -385,9 +376,16 @@ pub fn get_entries_range(
     start: usize,
     end: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let entries = load_entries_newest_first(db)?;
+    let read_txn = db.begin_read()?;
+    let table = match read_txn.open_table(ENTRIES) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
 
-    for entry in entries.iter().skip(start).take(end - start) {
+    for item in table.iter()?.rev().skip(start).take(end - start) {
+        let (_, value) = item?;
+        let entry: Entry = postcard::from_bytes(value.value())?;
         println!("{}::{}", entry.id, entry.content);
     }
 
@@ -577,12 +575,17 @@ mod tests {
         drop(db);
 
         let reader = open_db_read_only(&path).unwrap().unwrap();
-        let ids: Vec<u64> = load_entries_newest_first(&reader)
-            .unwrap()
+        let read_txn = reader.begin_read().unwrap();
+        let table = read_txn.open_table(ENTRIES).unwrap();
+        let ids: Vec<u64> = table
             .iter()
-            .map(|entry| entry.id)
+            .unwrap()
+            .rev()
+            .map(|item| item.unwrap().0.value())
             .collect();
         assert_eq!(ids, vec![3, 2, 1]);
+        drop(table);
+        drop(read_txn);
 
         assert!(get_entry_by_id(&reader, 2).unwrap());
         assert!(!get_entry_by_id(&reader, 99).unwrap());
