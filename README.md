@@ -6,7 +6,7 @@ A lightweight clipboard history manager for Wayland. It watches clipboard change
 
 - Native Wayland clipboard watching via `wl-clipboard-rs` (`ext-data-control` or `wlr-data-control` protocol)
 - Saves only plain text (`text/plain;charset=utf-8` and `text/plain`)
-- Ignores images, binary data, invalid UTF-8, and empty/whitespace-only strings
+- Ignores images, binary data, invalid UTF-8, empty/whitespace-only strings, and text larger than 1 MiB
 - Deduplicates consecutive identical clipboard values
 - Automatic cleanup on watcher startup:
   - removes expired entries (`expires_at <= now`)

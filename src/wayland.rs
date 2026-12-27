@@ -9,6 +9,19 @@ use std::thread;
 use wl_clipboard_rs::paste::{Error as PasteError, Seat};
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
 
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024; // 1 MiB
+
+/// Reads the clipboard payload, returning `None` if it exceeds `limit` bytes.
+fn read_limited(reader: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
+
 /// Selects a text MIME type: UTF-8 first, then plain text/plain.
 fn select_text_mime(mime_types: &[String]) -> Option<&str> {
     mime_types
@@ -83,11 +96,19 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
                     }
                 };
 
-                let mut bytes = Vec::new();
-                if let Err(e) = pipe.read_to_end(&mut bytes) {
-                    eprintln!("Failed to read clipboard pipe ('{mime}'): {e}");
-                    continue;
-                }
+                let bytes = match read_limited(&mut pipe, MAX_CLIPBOARD_BYTES) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => {
+                        eprintln!(
+                            "Skipped clipboard entry: exceeds maximum size of {MAX_CLIPBOARD_BYTES} bytes"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to read clipboard pipe ('{mime}'): {e}");
+                        continue;
+                    }
+                };
 
                 // Invalid UTF-8 is treated as binary data and skipped.
                 let Ok(content) = String::from_utf8(bytes) else {
@@ -111,4 +132,24 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
 
     println!("Watcher stopped.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_limited_accepts_input_at_limit() {
+        let data = vec![b'a'; 8];
+        let result = read_limited(Cursor::new(data.clone()), 8).unwrap();
+        assert_eq!(result, Some(data));
+    }
+
+    #[test]
+    fn read_limited_rejects_input_over_limit() {
+        let data = vec![b'a'; 9];
+        let result = read_limited(Cursor::new(data), 8).unwrap();
+        assert_eq!(result, None);
+    }
 }
