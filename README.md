@@ -11,7 +11,7 @@ A lightweight clipboard history manager for Wayland. It watches clipboard change
 - Automatic cleanup on watcher startup:
   - removes expired entries (`expires_at <= now`)
   - if more than 1000 entries remain, removes the 300 oldest
-- Safe concurrent reads: `--list` and `--get` work while the watcher is running
+- Safe concurrent access: `--list`, `--get`, `--delete`, and `--clear` work while the watcher is running
 - Clean shutdown on `Ctrl+C` / `SIGTERM`
 
 ## Requirements

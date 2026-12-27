@@ -93,9 +93,10 @@ pub fn open_db(path: &Path) -> Result<Database, Box<dyn Error>> {
         fs::create_dir_all(parent).map_err(|e| db_error(path, e))?;
     }
 
-    // SingleWriter lets --list/--get read the database while the watcher is running.
+    // MultiWriter lets the watcher and CLI commands open the database concurrently;
+    // redb serializes write transactions across processes.
     Database::builder()
-        .set_concurrency_mode(ConcurrencyMode::SingleWriter)
+        .set_concurrency_mode(ConcurrencyMode::MultiWriter)
         .create(path)
         .map_err(|e| db_open_error(path, e))
 }
@@ -106,7 +107,7 @@ pub fn open_db_read_only(path: &Path) -> Result<Option<ReadOnlyDatabase>, Box<dy
     }
 
     Database::builder()
-        .set_concurrency_mode(ConcurrencyMode::SingleWriter)
+        .set_concurrency_mode(ConcurrencyMode::MultiWriter)
         .open_read_only(path)
         .map(Some)
         .map_err(|e| db_open_error(path, e))
@@ -378,6 +379,28 @@ mod tests {
     fn cache_dir_falls_back_to_temp_dir() {
         let path = cache_dir_from(None, None, Path::new("/tmp"));
         assert_eq!(path, PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn writer_can_modify_database_while_another_handle_is_open() {
+        let path = temp_db_path("concurrent-writer");
+        let watcher_db = open_db(&path).unwrap();
+        assert!(create_entry(&watcher_db, "first").unwrap());
+
+        let cli_db = open_db(&path).unwrap();
+        assert!(delete_entry(&cli_db, 1).unwrap());
+        drop(cli_db);
+
+        let reader = open_db_read_only(&path).unwrap().unwrap();
+        let read_txn = reader.begin_read().unwrap();
+        let table = read_txn.open_table(ENTRIES).unwrap();
+        assert_eq!(table.iter().unwrap().count(), 0);
+
+        drop(table);
+        drop(read_txn);
+        drop(reader);
+        drop(watcher_db);
+        let _ = fs::remove_file(path);
     }
 
     #[test]
