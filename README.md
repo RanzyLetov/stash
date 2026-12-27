@@ -99,7 +99,7 @@ pub struct Entry {
 }
 ```
 
-Each entry is serialized with `postcard` and stored in the `entries` redb table.
+Each entry is serialized with `postcard` and stored in the `entries` redb table. Expiration timestamps are mirrored in an `expirations` metadata table so cleanup can prune entries without deserializing their contents.
 
 ## Autostart
 

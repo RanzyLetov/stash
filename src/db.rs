@@ -1,6 +1,6 @@
 use redb::{
-    ConcurrencyMode, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table,
-    TableDefinition, TableError,
+    ConcurrencyMode, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, Table, TableDefinition, TableError,
 };
 use serde::{Deserialize, Serialize};
 use std::error::Error;
@@ -37,6 +37,7 @@ impl From<LegacyEntry> for Entry {
 }
 
 const ENTRIES: TableDefinition<u64, &[u8]> = TableDefinition::new("entries");
+const EXPIRATIONS: TableDefinition<u64, u64> = TableDefinition::new("expirations");
 const LEGACY_ENTRIES: TableDefinition<u16, &[u8]> = TableDefinition::new("entries");
 
 const LIFETIME: u64 = 1209600; // 2 week
@@ -121,7 +122,33 @@ pub fn open_db(path: &Path) -> Result<Database, Box<dyn Error>> {
         .map_err(|e| db_open_error(path, e))?;
 
     migrate_legacy_entries(&db)?;
+    ensure_expirations_table(&db)?;
     Ok(db)
+}
+
+/// Creates the expiration metadata table for databases that predate it.
+fn ensure_expirations_table(db: &Database) -> Result<(), Box<dyn Error>> {
+    {
+        let read_txn = db.begin_read()?;
+        match read_txn.open_table(EXPIRATIONS) {
+            Ok(_) => return Ok(()),
+            Err(TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let write_txn = db.begin_write()?;
+    {
+        let entries = write_txn.open_table(ENTRIES)?;
+        let mut expirations = write_txn.open_table(EXPIRATIONS)?;
+        for item in entries.iter()? {
+            let (key, value) = item?;
+            let entry: Entry = postcard::from_bytes(value.value())?;
+            expirations.insert(key.value(), entry.expires_at)?;
+        }
+    }
+    write_txn.commit()?;
+    Ok(())
 }
 
 /// Migrates databases created before entry IDs were widened from u16 to u64.
@@ -220,6 +247,7 @@ pub fn create_entry(db: &Database, content: &str) -> Result<bool, Box<dyn Error>
 
     let inserted = {
         let mut table = write_txn.open_table(ENTRIES)?;
+        let mut expirations = write_txn.open_table(EXPIRATIONS)?;
 
         let last_content = match table.last()? {
             Some((_, value)) => {
@@ -233,15 +261,17 @@ pub fn create_entry(db: &Database, content: &str) -> Result<bool, Box<dyn Error>
             false
         } else {
             let id = next_entry_id(&table)?;
+            let expires_at = get_timestamp() + LIFETIME;
             let entry = Entry {
                 id,
                 kind: String::from("Text"),
                 content: content.to_owned(),
-                expires_at: get_timestamp() + LIFETIME,
+                expires_at,
             };
 
             let bytes = postcard::to_allocvec(&entry)?;
             table.insert(id, bytes.as_slice())?;
+            expirations.insert(id, expires_at)?;
             true
         }
     };
@@ -264,27 +294,24 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
 
     {
         let mut table = write_txn.open_table(ENTRIES)?;
-        let mut expired_ids = Vec::new();
-        let mut alive_ids = Vec::new();
+        let mut expirations = write_txn.open_table(EXPIRATIONS)?;
 
-        for item in table.iter()? {
-            let (key, value) = item?;
-            let entry: Entry = postcard::from_bytes(value.value())?;
-            if entry.expires_at <= now {
-                expired_ids.push(key.value());
-            } else {
-                alive_ids.push(key.value());
+        {
+            let expired = expirations.extract_if(.., |_, expires_at| expires_at <= now)?;
+            for item in expired {
+                let (id, _) = item?;
+                table.remove(id.value())?;
+                stats.expired_removed += 1;
             }
         }
 
-        stats.expired_removed = expired_ids.len();
-        for id in expired_ids {
-            table.remove(id)?;
-        }
-
-        if alive_ids.len() > MAX_ENTRIES {
-            for id in alive_ids.into_iter().take(REMOVE_BATCH) {
-                table.remove(id)?;
+        let alive_count = expirations.len()? as usize;
+        if alive_count > MAX_ENTRIES {
+            for _ in 0..REMOVE_BATCH {
+                let Some((id, _)) = expirations.pop_first()? else {
+                    break;
+                };
+                table.remove(id.value())?;
                 stats.overflow_removed += 1;
             }
         }
@@ -298,7 +325,12 @@ pub fn delete_entry(db: &Database, id: u64) -> Result<bool, Box<dyn Error>> {
     let write_txn = db.begin_write()?;
     let existed = {
         let mut table = write_txn.open_table(ENTRIES)?;
-        table.remove(id)?.is_some()
+        let mut expirations = write_txn.open_table(EXPIRATIONS)?;
+        let existed = table.remove(id)?.is_some();
+        if existed {
+            expirations.remove(id)?;
+        }
+        existed
     };
 
     if existed {
@@ -312,27 +344,24 @@ pub fn delete_entry(db: &Database, id: u64) -> Result<bool, Box<dyn Error>> {
 
 pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
     let write_txn = db.begin_write()?;
-    let ids = {
+    let removed = {
         let mut table = write_txn.open_table(ENTRIES)?;
-        let ids: Vec<u64> = table
-            .iter()?
-            .map(|item| item.map(|(key, _)| key.value()))
-            .collect::<Result<_, _>>()?;
-
-        for &id in &ids {
-            table.remove(id)?;
+        let mut expirations = write_txn.open_table(EXPIRATIONS)?;
+        let removed = table.len()? as usize;
+        if removed > 0 {
+            table.retain(|_, _| false)?;
+            expirations.retain(|_, _| false)?;
         }
-
-        ids
+        removed
     };
 
-    if !ids.is_empty() {
+    if removed > 0 {
         write_txn.commit()?;
     } else {
         write_txn.abort()?;
     }
 
-    Ok(ids.len())
+    Ok(removed)
 }
 
 /// Builds a one-line preview: collapses whitespace/newlines and truncates to the limit.
@@ -462,9 +491,11 @@ mod tests {
         let write_txn = db.begin_write().unwrap();
         {
             let mut table = write_txn.open_table(ENTRIES).unwrap();
+            let mut expirations = write_txn.open_table(EXPIRATIONS).unwrap();
             for entry in entries {
                 let bytes = postcard::to_allocvec(entry).unwrap();
                 table.insert(entry.id, bytes.as_slice()).unwrap();
+                expirations.insert(entry.id, entry.expires_at).unwrap();
             }
         }
         write_txn.commit().unwrap();
@@ -626,6 +657,41 @@ mod tests {
         assert!(!get_entry_by_id(&reader, 99).unwrap());
 
         drop(reader);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn migrates_u64_database_without_expirations_metadata() {
+        let path = temp_db_path("metadata-migration");
+        let expires_at = get_timestamp() + 100_000;
+        {
+            let db = Database::create(&path).unwrap();
+            let write_txn = db.begin_write().unwrap();
+            {
+                let mut table = write_txn.open_table(ENTRIES).unwrap();
+                let entry = make_entry(7, expires_at);
+                let bytes = postcard::to_allocvec(&entry).unwrap();
+                table.insert(entry.id, bytes.as_slice()).unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let db = open_db(&path).unwrap();
+        {
+            let read_txn = db.begin_read().unwrap();
+            let expirations = read_txn.open_table(EXPIRATIONS).unwrap();
+            assert_eq!(expirations.get(7).unwrap().unwrap().value(), expires_at);
+        }
+
+        assert_eq!(clear_entries(&db).unwrap(), 1);
+        assert!(remaining_ids(&db).is_empty());
+        let read_txn = db.begin_read().unwrap();
+        let expirations = read_txn.open_table(EXPIRATIONS).unwrap();
+        assert!(expirations.get(7).unwrap().is_none());
+
+        drop(expirations);
+        drop(read_txn);
+        drop(db);
         let _ = fs::remove_file(path);
     }
 
