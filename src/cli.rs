@@ -5,6 +5,7 @@ pub enum Command {
     Watch,
     List,
     Get { start: usize, end: usize },
+    GetById { id: u64 },
     Delete { id: u64 },
     Clear,
     Help,
@@ -27,6 +28,8 @@ pub fn parse(args: &[String]) -> Result<Command, Box<dyn Error>> {
             Ok(Command::Get { start, end })
         }
         [flag, ..] if flag == "--get" => Err("usage: stash --get <start> <end>".into()),
+        [flag, id] if flag == "--get-id" => Ok(Command::GetById { id: parse_id(id)? }),
+        [flag, ..] if flag == "--get-id" => Err("usage: stash --get-id <id>".into()),
         [flag, id] if flag == "--delete" => Ok(Command::Delete { id: parse_id(id)? }),
         [flag, ..] if flag == "--delete" => Err("usage: stash --delete <id>".into()),
         [flag] if flag == "--clear" => Ok(Command::Clear),
@@ -72,6 +75,16 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 eprintln!("Database has not been created yet: {}", path.display());
             }
         }
+        Command::GetById { id } => {
+            let path = db::db_path();
+            if let Some(db) = db::open_db_read_only(&path)? {
+                if !db::get_entry_by_id(&db, id)? {
+                    eprintln!("Entry id={id} not found");
+                }
+            } else {
+                eprintln!("Database has not been created yet: {}", path.display());
+            }
+        }
         Command::Delete { id } => {
             let path = db::db_path();
             if !path.exists() {
@@ -106,6 +119,7 @@ fn usage() -> &'static str {
      stash                       watch the Wayland clipboard and save text\n  \
      stash --list                list all saved entries\n  \
      stash --get <start> <end>   print entries with indices in [start, end)\n  \
+     stash --get-id <id>         print the entry with the given id\n  \
      stash --delete <id>         delete an entry by id\n  \
      stash --clear               delete all entries"
 }

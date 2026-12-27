@@ -11,7 +11,7 @@ A lightweight clipboard history manager for Wayland. It watches clipboard change
 - Automatic cleanup on watcher startup:
   - removes expired entries (`expires_at <= now`)
   - if more than 1000 entries remain, removes the 300 oldest
-- Safe concurrent access: `--list`, `--get`, `--delete`, and `--clear` work while the watcher is running
+- Safe concurrent access: `--list`, `--get`, `--get-id`, `--delete`, and `--clear` work while the watcher is running
 - Clean shutdown on `Ctrl+C` / `SIGTERM`
 
 ## Requirements
@@ -33,6 +33,7 @@ install -m 755 target/release/stash /usr/local/bin/stash
 stash                       watch the Wayland clipboard and save text
 stash --list                list all saved entries
 stash --get <start> <end>   print entries with indices in [start, end)
+stash --get-id <id>         print the entry with the given id
 stash --delete <id>         delete an entry by id
 stash --clear               delete all entries
 ```
@@ -51,10 +52,16 @@ List history (newest first, format `<id>\t<one-line preview>`):
 stash --list
 ```
 
-`--get` uses 0-based table indices, not entry IDs. The range is `[start, end)`:
+`--get` uses 0-based indices in the same newest-first order as `--list`, not entry IDs. The range is `[start, end)`:
 
 ```bash
 stash --get 0 20
+```
+
+Fetch a single entry by its ID (the first column of `--list`):
+
+```bash
+stash --get-id 42
 ```
 
 Delete a single entry by its ID:
@@ -69,7 +76,7 @@ Delete all entries:
 stash --clear
 ```
 
-`--list` shows a one-line preview of each entry: whitespace and newlines are collapsed, and previews longer than 80 characters are truncated with `…`. `--get` prints the full content as `<id>::<content>`.
+`--list` shows entries newest first, with a one-line preview of each entry: whitespace and newlines are collapsed, and previews longer than 80 characters are truncated with `…`. `--get` and `--get-id` print the full content as `<id>::<content>`.
 
 ## Database
 

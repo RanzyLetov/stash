@@ -348,11 +348,12 @@ fn preview_oneline(content: &str) -> String {
     }
 }
 
-pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
+/// Loads all entries in the order displayed by `--list`: newest first.
+fn load_entries_newest_first(db: &ReadOnlyDatabase) -> Result<Vec<Entry>, Box<dyn Error>> {
     let read_txn = db.begin_read()?;
     let table = match read_txn.open_table(ENTRIES) {
         Ok(table) => table,
-        Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+        Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
 
@@ -361,8 +362,15 @@ pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
         let (_, value) = item?;
         entries.push(postcard::from_bytes::<Entry>(value.value())?);
     }
+    entries.reverse();
 
-    for entry in entries.iter().rev() {
+    Ok(entries)
+}
+
+pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
+    let entries = load_entries_newest_first(db)?;
+
+    for entry in &entries {
         println!("{}\t{}", entry.id, preview_oneline(&entry.content));
     }
 
@@ -370,28 +378,39 @@ pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
 }
 
 /// Prints entries by indices in the half-open range [start, end) (start included,
-/// end excluded). Indexing is 0-based and refers to the position in the table
-/// ordered by id key, not to the id value itself: e.g. `--get 0 20` prints the first 20 entries.
+/// end excluded). Indexing is 0-based and follows the same newest-first order as
+/// `--list`: e.g. `--get 0 20` prints the 20 newest entries.
 pub fn get_entries_range(
     db: &ReadOnlyDatabase,
     start: usize,
     end: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let read_txn = db.begin_read()?;
-    let table = match read_txn.open_table(ENTRIES) {
-        Ok(table) => table,
-        Err(TableError::TableDoesNotExist(_)) => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
+    let entries = load_entries_newest_first(db)?;
 
-    for item in table.iter()?.skip(start).take(end - start) {
-        let (_, value) = item?;
-        let entry: Entry = postcard::from_bytes(value.value())?;
-
+    for entry in entries.iter().skip(start).take(end - start) {
         println!("{}::{}", entry.id, entry.content);
     }
 
     Ok(())
+}
+
+/// Prints a single entry in the same `<id>::<content>` format as `--get`.
+/// Returns `true` if the entry exists.
+pub fn get_entry_by_id(db: &ReadOnlyDatabase, id: u64) -> Result<bool, Box<dyn Error>> {
+    let read_txn = db.begin_read()?;
+    let table = match read_txn.open_table(ENTRIES) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+
+    let Some(value) = table.get(id)? else {
+        return Ok(false);
+    };
+    let entry: Entry = postcard::from_bytes(value.value())?;
+    println!("{}::{}", entry.id, entry.content);
+
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -539,6 +558,36 @@ mod tests {
         drop(table);
         drop(read_txn);
         drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn lists_entries_newest_first_and_fetches_by_id() {
+        let path = temp_db_path("order-and-get-id");
+        let db = open_db(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        insert_entries(
+            &db,
+            &[
+                make_entry(1, expires_at),
+                make_entry(2, expires_at),
+                make_entry(3, expires_at),
+            ],
+        );
+        drop(db);
+
+        let reader = open_db_read_only(&path).unwrap().unwrap();
+        let ids: Vec<u64> = load_entries_newest_first(&reader)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+
+        assert!(get_entry_by_id(&reader, 2).unwrap());
+        assert!(!get_entry_by_id(&reader, 99).unwrap());
+
+        drop(reader);
         let _ = fs::remove_file(path);
     }
 
