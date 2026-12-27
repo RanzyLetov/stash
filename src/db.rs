@@ -337,15 +337,50 @@ pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
 
 /// Builds a one-line preview: collapses whitespace/newlines and truncates to the limit.
 fn preview_oneline(content: &str) -> String {
-    let single_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars();
-    let preview: String = chars.by_ref().take(PREVIEW_MAX_CHARS).collect();
+    let mut preview = String::with_capacity(PREVIEW_MAX_CHARS + '…'.len_utf8());
+    let mut count = 0;
+    let mut pending_space = false;
+    let mut truncated = false;
+    let mut chars = content.chars();
 
-    if chars.next().is_some() {
-        format!("{preview}…")
-    } else {
-        preview
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            if !preview.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        if pending_space {
+            if count == PREVIEW_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            preview.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+
+        if count == PREVIEW_MAX_CHARS {
+            truncated = true;
+            break;
+        }
+
+        preview.push(ch);
+        count += 1;
+
+        if count == PREVIEW_MAX_CHARS {
+            // Trailing whitespace is ignored, so only a later non-whitespace
+            // character means the normalized preview was truncated.
+            truncated = chars.any(|next| !next.is_whitespace());
+            break;
+        }
     }
+
+    if truncated {
+        preview.push('…');
+    }
+    preview
 }
 
 /// Prints all entries newest first and returns how many were printed.
@@ -624,6 +659,17 @@ mod tests {
 
         let long = "a".repeat(PREVIEW_MAX_CHARS + 10);
         let preview = preview_oneline(&long);
+        assert_eq!(preview.chars().count(), PREVIEW_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+
+        let exact_with_trailing_whitespace = format!("{} \n\t", "b".repeat(PREVIEW_MAX_CHARS));
+        assert_eq!(
+            preview_oneline(&exact_with_trailing_whitespace),
+            "b".repeat(PREVIEW_MAX_CHARS)
+        );
+
+        let multibyte = "я".repeat(PREVIEW_MAX_CHARS + 5);
+        let preview = preview_oneline(&multibyte);
         assert_eq!(preview.chars().count(), PREVIEW_MAX_CHARS + 1);
         assert!(preview.ends_with('…'));
     }
