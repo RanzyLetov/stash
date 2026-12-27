@@ -1,0 +1,409 @@
+use redb::{
+    ConcurrencyMode, Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table,
+    TableDefinition, TableError,
+};
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u16,
+    pub kind: String,
+    pub content: String,
+    pub expires_at: u64,
+}
+
+const ENTRIES: TableDefinition<u16, &[u8]> = TableDefinition::new("entries");
+
+const LIFETIME: u64 = 1209600; // 2 week
+
+pub const MAX_ENTRIES: usize = 1000;
+const REMOVE_BATCH: usize = 300;
+const PREVIEW_MAX_CHARS: usize = 80;
+
+const DB_PATH: &str = "/home/letov/.cache/stash/clipboard.redb";
+
+#[derive(Debug, Default)]
+pub struct CleanupStats {
+    pub expired_removed: usize,
+    pub overflow_removed: usize,
+}
+
+impl CleanupStats {
+    pub fn total_removed(&self) -> usize {
+        self.expired_removed + self.overflow_removed
+    }
+}
+
+/// The database is always stored at `/home/letov/.cache/stash/clipboard.redb`
+/// regardless of the current working directory.
+pub fn db_path() -> PathBuf {
+    PathBuf::from(DB_PATH)
+}
+
+fn db_error(path: &Path, err: impl std::fmt::Display) -> Box<dyn Error> {
+    format!("failed to open database {}: {err}", path.display()).into()
+}
+
+fn db_open_error(path: &Path, err: redb::DatabaseError) -> Box<dyn Error> {
+    if matches!(err, redb::DatabaseError::DatabaseAlreadyOpen) {
+        return format!(
+            "database {} is already open by another process; \
+             stop the old stash instance and try again",
+            path.display()
+        )
+        .into();
+    }
+    db_error(path, err)
+}
+
+pub fn open_db(path: &Path) -> Result<Database, Box<dyn Error>> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| db_error(path, e))?;
+    }
+
+    // SingleWriter lets --list/--get read the database while the watcher is running.
+    Database::builder()
+        .set_concurrency_mode(ConcurrencyMode::SingleWriter)
+        .create(path)
+        .map_err(|e| db_open_error(path, e))
+}
+
+pub fn open_db_read_only(path: &Path) -> Result<Option<ReadOnlyDatabase>, Box<dyn Error>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    Database::builder()
+        .set_concurrency_mode(ConcurrencyMode::SingleWriter)
+        .open_read_only(path)
+        .map(Some)
+        .map_err(|e| db_open_error(path, e))
+}
+
+fn get_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn next_entry_id(table: &Table<u16, &[u8]>) -> Result<u16, Box<dyn Error>> {
+    let last_id = match table.last()? {
+        Some((k, _)) => k.value(),
+        None => 0,
+    };
+
+    last_id
+        .checked_add(1)
+        .ok_or_else(|| "u16 id overflow: too many entries".into())
+}
+
+/// Creates a redb entry if `content` differs from the latest saved entry.
+/// Returns `true` if the entry was added.
+pub fn create_entry(db: &Database, content: &str) -> Result<bool, Box<dyn Error>> {
+    let write_txn = db.begin_write()?;
+
+    let inserted = {
+        let mut table = write_txn.open_table(ENTRIES)?;
+
+        let last_content = match table.last()? {
+            Some((_, value)) => {
+                let last_entry: Entry = postcard::from_bytes(value.value())?;
+                Some(last_entry.content)
+            }
+            None => None,
+        };
+
+        if last_content.as_deref() == Some(content) {
+            false
+        } else {
+            let id = next_entry_id(&table)?;
+            let entry = Entry {
+                id,
+                kind: String::from("Text"),
+                content: content.to_owned(),
+                expires_at: get_timestamp() + LIFETIME,
+            };
+
+            let bytes = postcard::to_allocvec(&entry)?;
+            table.insert(id, bytes.as_slice())?;
+            true
+        }
+    };
+
+    if inserted {
+        write_txn.commit()?;
+    } else {
+        write_txn.abort()?;
+    }
+
+    Ok(inserted)
+}
+
+/// Removes expired entries, then if more than `MAX_ENTRIES` remain,
+/// removes the `REMOVE_BATCH` oldest entries.
+pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
+    let now = get_timestamp();
+    let write_txn = db.begin_write()?;
+    let mut stats = CleanupStats::default();
+
+    {
+        let mut table = write_txn.open_table(ENTRIES)?;
+        let mut expired_ids = Vec::new();
+        let mut alive_ids = Vec::new();
+
+        for item in table.iter()? {
+            let (key, value) = item?;
+            let entry: Entry = postcard::from_bytes(value.value())?;
+            if entry.expires_at <= now {
+                expired_ids.push(key.value());
+            } else {
+                alive_ids.push(key.value());
+            }
+        }
+
+        stats.expired_removed = expired_ids.len();
+        for id in expired_ids {
+            table.remove(id)?;
+        }
+
+        if alive_ids.len() > MAX_ENTRIES {
+            for id in alive_ids.into_iter().take(REMOVE_BATCH) {
+                table.remove(id)?;
+                stats.overflow_removed += 1;
+            }
+        }
+    }
+
+    write_txn.commit()?;
+    Ok(stats)
+}
+
+pub fn delete_entry(db: &Database, id: u16) -> Result<bool, Box<dyn Error>> {
+    let write_txn = db.begin_write()?;
+    let existed = {
+        let mut table = write_txn.open_table(ENTRIES)?;
+        table.remove(id)?.is_some()
+    };
+
+    if existed {
+        write_txn.commit()?;
+    } else {
+        write_txn.abort()?;
+    }
+
+    Ok(existed)
+}
+
+pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
+    let write_txn = db.begin_write()?;
+    let ids = {
+        let mut table = write_txn.open_table(ENTRIES)?;
+        let ids: Vec<u16> = table
+            .iter()?
+            .map(|item| item.map(|(key, _)| key.value()))
+            .collect::<Result<_, _>>()?;
+
+        for &id in &ids {
+            table.remove(id)?;
+        }
+
+        ids
+    };
+
+    if !ids.is_empty() {
+        write_txn.commit()?;
+    } else {
+        write_txn.abort()?;
+    }
+
+    Ok(ids.len())
+}
+
+/// Builds a one-line preview: collapses whitespace/newlines and truncates to the limit.
+fn preview_oneline(content: &str) -> String {
+    let single_line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let preview: String = chars.by_ref().take(PREVIEW_MAX_CHARS).collect();
+
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
+    let read_txn = db.begin_read()?;
+    let table = match read_txn.open_table(ENTRIES) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut entries = Vec::new();
+    for item in table.iter()? {
+        let (_, value) = item?;
+        entries.push(postcard::from_bytes::<Entry>(value.value())?);
+    }
+
+    for entry in entries.iter().rev() {
+        println!("{}\t{}", entry.id, preview_oneline(&entry.content));
+    }
+
+    Ok(entries.len())
+}
+
+/// Prints entries by indices in the half-open range [start, end) (start included,
+/// end excluded). Indexing is 0-based and refers to the position in the table
+/// ordered by id key, not to the id value itself: e.g. `--get 0 20` prints the first 20 entries.
+pub fn get_entries_range(
+    db: &ReadOnlyDatabase,
+    start: usize,
+    end: usize,
+) -> Result<(), Box<dyn Error>> {
+    let read_txn = db.begin_read()?;
+    let table = match read_txn.open_table(ENTRIES) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    for item in table.iter()?.skip(start).take(end - start) {
+        let (_, value) = item?;
+        let entry: Entry = postcard::from_bytes(value.value())?;
+
+        println!("{}::{}", entry.id, entry.content);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("stash-{name}-{}-{nanos}.redb", std::process::id()))
+    }
+
+    fn insert_entries(db: &Database, entries: &[Entry]) {
+        let write_txn = db.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(ENTRIES).unwrap();
+            for entry in entries {
+                let bytes = postcard::to_allocvec(entry).unwrap();
+                table.insert(entry.id, bytes.as_slice()).unwrap();
+            }
+        }
+        write_txn.commit().unwrap();
+    }
+
+    fn remaining_ids(db: &Database) -> Vec<u16> {
+        let read_txn = db.begin_read().unwrap();
+        let table = read_txn.open_table(ENTRIES).unwrap();
+        table
+            .iter()
+            .unwrap()
+            .map(|item| item.unwrap().0.value())
+            .collect()
+    }
+
+    fn make_entry(id: u16, expires_at: u64) -> Entry {
+        Entry {
+            id,
+            kind: String::from("Text"),
+            content: format!("value-{id}"),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn removes_expired_entries() {
+        let path = temp_db_path("expired");
+        let db = Database::create(&path).unwrap();
+        let now = get_timestamp();
+        insert_entries(
+            &db,
+            &[
+                make_entry(1, now - 10),
+                make_entry(2, now + 1000),
+                make_entry(3, now - 1),
+            ],
+        );
+
+        let stats = cleanup_entries(&db).unwrap();
+
+        assert_eq!(stats.expired_removed, 2);
+        assert_eq!(stats.overflow_removed, 0);
+        assert_eq!(remaining_ids(&db), vec![2]);
+
+        drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn preview_is_single_line_and_truncated() {
+        assert_eq!(preview_oneline("hello\n\tworld   foo"), "hello world foo");
+
+        let long = "a".repeat(PREVIEW_MAX_CHARS + 10);
+        let preview = preview_oneline(&long);
+        assert_eq!(preview.chars().count(), PREVIEW_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn deletes_entry_by_id_and_clears_all() {
+        let path = temp_db_path("delete");
+        let db = Database::create(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        insert_entries(
+            &db,
+            &[
+                make_entry(1, expires_at),
+                make_entry(2, expires_at),
+                make_entry(3, expires_at),
+            ],
+        );
+
+        assert!(delete_entry(&db, 2).unwrap());
+        assert!(!delete_entry(&db, 2).unwrap());
+        assert_eq!(remaining_ids(&db), vec![1, 3]);
+
+        assert_eq!(clear_entries(&db).unwrap(), 2);
+        assert!(remaining_ids(&db).is_empty());
+        assert_eq!(clear_entries(&db).unwrap(), 0);
+
+        drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn removes_oldest_entries_over_limit() {
+        let path = temp_db_path("overflow");
+        let db = Database::create(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        let entries: Vec<Entry> = (1..=1005).map(|id| make_entry(id, expires_at)).collect();
+        insert_entries(&db, &entries);
+
+        let stats = cleanup_entries(&db).unwrap();
+
+        assert_eq!(stats.expired_removed, 0);
+        assert_eq!(stats.overflow_removed, 300);
+        let ids = remaining_ids(&db);
+        assert_eq!(ids.len(), 705);
+        assert_eq!(ids.first(), Some(&301));
+        assert_eq!(ids.last(), Some(&1005));
+
+        drop(db);
+        let _ = fs::remove_file(path);
+    }
+}

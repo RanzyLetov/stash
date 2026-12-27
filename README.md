@@ -1,0 +1,121 @@
+# stash
+
+A lightweight clipboard history manager for Wayland. It watches clipboard changes natively, saves text entries to a local [redb](https://github.com/cberner/redb) database, and provides a small CLI for browsing and managing the history.
+
+## Features
+
+- Native Wayland clipboard watching via `wl-clipboard-rs` (`ext-data-control` or `wlr-data-control` protocol)
+- Saves only plain text (`text/plain;charset=utf-8` and `text/plain`)
+- Ignores images, binary data, invalid UTF-8, and empty/whitespace-only strings
+- Deduplicates consecutive identical clipboard values
+- Automatic cleanup on watcher startup:
+  - removes expired entries (`expires_at <= now`)
+  - if more than 1000 entries remain, removes the 300 oldest
+- Safe concurrent reads: `--list` and `--get` work while the watcher is running
+- Clean shutdown on `Ctrl+C` / `SIGTERM`
+
+## Requirements
+
+- Linux with a Wayland session
+- A compositor supporting `wlr-data-control` or `ext-data-control`
+- Rust toolchain (edition 2024)
+
+## Build and install
+
+```bash
+cargo build --release
+install -m 755 target/release/stash /usr/local/bin/stash
+```
+
+## Usage
+
+```text
+stash                       watch the Wayland clipboard and save text
+stash --list                list all saved entries
+stash --get <start> <end>   print entries with indices in [start, end)
+stash --delete <id>         delete an entry by id
+stash --clear               delete all entries
+```
+
+### Examples
+
+Start the background watcher:
+
+```bash
+stash
+```
+
+List history (newest first, format `<id>\t<one-line preview>`):
+
+```bash
+stash --list
+```
+
+`--get` uses 0-based table indices, not entry IDs. The range is `[start, end)`:
+
+```bash
+stash --get 0 20
+```
+
+Delete a single entry by its ID:
+
+```bash
+stash --delete 42
+```
+
+Delete all entries:
+
+```bash
+stash --clear
+```
+
+`--list` shows a one-line preview of each entry: whitespace and newlines are collapsed, and previews longer than 80 characters are truncated with `…`. `--get` prints the full content as `<id>::<content>`.
+
+## Database
+
+The database is stored at:
+
+```text
+/home/letov/.cache/stash/clipboard.redb
+```
+
+The path is defined by `DB_PATH` in `src/db.rs`.
+
+Entries contain:
+
+```rust
+pub struct Entry {
+    pub id: u16,
+    pub kind: String,
+    pub content: String,
+    pub expires_at: u64,
+}
+```
+
+Each entry is serialized with `postcard` and stored in the `entries` redb table.
+
+## Autostart
+
+You can start the watcher from your compositor's autostart configuration. For Hyprland, add to `hyprland.conf`:
+
+```ini
+exec-once = /usr/local/bin/stash
+```
+
+## Project structure
+
+```text
+src/
+  main.rs      entry point and top-level error handling
+  cli.rs       argument parsing and command dispatch
+  db.rs        redb storage, cleanup, previews, and database tests
+  wayland.rs   Wayland clipboard watcher and signal handling
+```
+
+## Development
+
+```bash
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
