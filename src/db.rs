@@ -3,9 +3,11 @@ use redb::{
     ReadableTableMetadata, Table, TableDefinition, TableError,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -38,6 +40,8 @@ impl From<LegacyEntry> for Entry {
 
 const ENTRIES: TableDefinition<u64, &[u8]> = TableDefinition::new("entries");
 const EXPIRATIONS: TableDefinition<u64, u64> = TableDefinition::new("expirations");
+const LAST_HASH: TableDefinition<u8, u64> = TableDefinition::new("last_hash");
+const LAST_HASH_KEY: u8 = 0;
 const LEGACY_ENTRIES: TableDefinition<u16, &[u8]> = TableDefinition::new("entries");
 
 const LIFETIME: u64 = 1209600; // 2 week
@@ -123,7 +127,63 @@ pub fn open_db(path: &Path) -> Result<Database, Box<dyn Error>> {
 
     migrate_legacy_entries(&db)?;
     ensure_expirations_table(&db)?;
+    ensure_last_hash_table(&db)?;
     Ok(db)
+}
+
+fn content_hash(content: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn refresh_last_hash(
+    entries: &Table<u64, &[u8]>,
+    last_hash: &mut Table<u8, u64>,
+) -> Result<(), Box<dyn Error>> {
+    match entries.last()? {
+        Some((_, value)) => {
+            let entry: Entry = postcard::from_bytes(value.value())?;
+            last_hash.insert(LAST_HASH_KEY, content_hash(&entry.content))?;
+        }
+        None => {
+            last_hash.remove(LAST_HASH_KEY)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds or repairs the cached hash of the latest entry.
+fn ensure_last_hash_table(db: &Database) -> Result<(), Box<dyn Error>> {
+    {
+        let read_txn = db.begin_read()?;
+        let has_cached_hash = match read_txn.open_table(LAST_HASH) {
+            Ok(table) => table.get(LAST_HASH_KEY)?.is_some(),
+            Err(TableError::TableDoesNotExist(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        if has_cached_hash {
+            return Ok(());
+        }
+
+        let has_entries = match read_txn.open_table(ENTRIES) {
+            Ok(table) => table.last()?.is_some(),
+            Err(TableError::TableDoesNotExist(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        if !has_entries {
+            return Ok(());
+        }
+    }
+
+    let write_txn = db.begin_write()?;
+    {
+        let entries = write_txn.open_table(ENTRIES)?;
+        let mut last_hash = write_txn.open_table(LAST_HASH)?;
+        refresh_last_hash(&entries, &mut last_hash)?;
+    }
+    write_txn.commit()?;
+    Ok(())
 }
 
 /// Creates the expiration metadata table for databases that predate it.
@@ -248,16 +308,21 @@ pub fn create_entry(db: &Database, content: &str) -> Result<bool, Box<dyn Error>
     let inserted = {
         let mut table = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
+        let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
 
-        let last_content = match table.last()? {
-            Some((_, value)) => {
-                let last_entry: Entry = postcard::from_bytes(value.value())?;
-                Some(last_entry.content)
-            }
-            None => None,
+        let hash = content_hash(content);
+        let last_hash = match last_hash_table.get(LAST_HASH_KEY)? {
+            Some(value) => Some(value.value()),
+            None => match table.last()? {
+                Some((_, value)) => {
+                    let last_entry: Entry = postcard::from_bytes(value.value())?;
+                    Some(content_hash(&last_entry.content))
+                }
+                None => None,
+            },
         };
 
-        if last_content.as_deref() == Some(content) {
+        if last_hash == Some(hash) {
             false
         } else {
             let id = next_entry_id(&table)?;
@@ -272,6 +337,7 @@ pub fn create_entry(db: &Database, content: &str) -> Result<bool, Box<dyn Error>
             let bytes = postcard::to_allocvec(&entry)?;
             table.insert(id, bytes.as_slice())?;
             expirations.insert(id, expires_at)?;
+            last_hash_table.insert(LAST_HASH_KEY, hash)?;
             true
         }
     };
@@ -295,6 +361,7 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
     {
         let mut table = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
+        let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
 
         {
             let expired = expirations.extract_if(.., |_, expires_at| expires_at <= now)?;
@@ -315,6 +382,10 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
                 stats.overflow_removed += 1;
             }
         }
+
+        if stats.total_removed() > 0 {
+            refresh_last_hash(&table, &mut last_hash_table)?;
+        }
     }
 
     write_txn.commit()?;
@@ -326,9 +397,14 @@ pub fn delete_entry(db: &Database, id: u64) -> Result<bool, Box<dyn Error>> {
     let existed = {
         let mut table = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
+        let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
+        let was_last = table.last()?.map(|(key, _)| key.value()) == Some(id);
         let existed = table.remove(id)?.is_some();
         if existed {
             expirations.remove(id)?;
+            if was_last {
+                refresh_last_hash(&table, &mut last_hash_table)?;
+            }
         }
         existed
     };
@@ -347,10 +423,12 @@ pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
     let removed = {
         let mut table = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
+        let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let removed = table.len()? as usize;
         if removed > 0 {
             table.retain(|_, _| false)?;
             expirations.retain(|_, _| false)?;
+            last_hash_table.retain(|_, _| false)?;
         }
         removed
     };
@@ -681,6 +759,11 @@ mod tests {
             let read_txn = db.begin_read().unwrap();
             let expirations = read_txn.open_table(EXPIRATIONS).unwrap();
             assert_eq!(expirations.get(7).unwrap().unwrap().value(), expires_at);
+            let last_hash = read_txn.open_table(LAST_HASH).unwrap();
+            assert_eq!(
+                last_hash.get(LAST_HASH_KEY).unwrap().unwrap().value(),
+                content_hash("value-7")
+            );
         }
 
         assert_eq!(clear_entries(&db).unwrap(), 1);
@@ -691,6 +774,30 @@ mod tests {
 
         drop(expirations);
         drop(read_txn);
+        drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn deduplicates_against_latest_entry_hash() {
+        let path = temp_db_path("dedup-hash");
+        let db = open_db(&path).unwrap();
+
+        assert!(create_entry(&db, "one").unwrap());
+        assert!(!create_entry(&db, "one").unwrap());
+        assert!(create_entry(&db, "two").unwrap());
+        assert!(!create_entry(&db, "two").unwrap());
+
+        assert!(delete_entry(&db, 2).unwrap());
+        assert!(!create_entry(&db, "one").unwrap());
+        assert!(create_entry(&db, "three").unwrap());
+        assert!(!create_entry(&db, "three").unwrap());
+
+        assert_eq!(clear_entries(&db).unwrap(), 2);
+        assert!(create_entry(&db, "four").unwrap());
+        assert!(!create_entry(&db, "four").unwrap());
+        assert_eq!(remaining_ids(&db), vec![1]);
+
         drop(db);
         let _ = fs::remove_file(path);
     }
