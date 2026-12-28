@@ -7,9 +7,17 @@ use std::io::Read;
 use std::path::Path;
 use std::thread;
 use wl_clipboard_rs::paste::{Error as PasteError, Seat};
-use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
+use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Offer, Watcher};
 
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024; // 1 MiB
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024; // 20 MiB
+
+const IMAGE_MIMES: [(&str, &str); 4] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/webp", "webp"),
+    ("image/bmp", "bmp"),
+];
 
 /// Reads the clipboard payload, returning `None` if it exceeds `limit` bytes.
 fn read_limited(reader: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
@@ -24,17 +32,118 @@ fn read_limited(reader: impl Read, limit: usize) -> std::io::Result<Option<Vec<u
     }
 }
 
+fn read_offer(offer: &mut Offer<'_>, mime: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    let mut pipe = offer
+        .receive(mime)
+        .map_err(|e| format!("failed to request '{mime}' data from the clipboard: {e}"))?;
+    read_limited(&mut pipe, limit)
+        .map_err(|e| format!("failed to read clipboard pipe ('{mime}'): {e}"))
+}
+
+fn base_mime(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or(mime).trim()
+}
+
+fn matching_mime<'a>(mime_types: &'a [String], wanted: &str) -> Option<&'a str> {
+    mime_types
+        .iter()
+        .find(|mime| base_mime(mime).eq_ignore_ascii_case(wanted))
+        .map(String::as_str)
+}
+
+fn select_uri_mime(mime_types: &[String]) -> Option<(&str, bool)> {
+    if let Some(mime) = matching_mime(mime_types, "text/uri-list") {
+        Some((mime, false))
+    } else {
+        matching_mime(mime_types, "x-special/gnome-copied-files").map(|mime| (mime, true))
+    }
+}
+
+fn select_image_mime(mime_types: &[String]) -> Option<(&str, &'static str)> {
+    IMAGE_MIMES
+        .iter()
+        .find_map(|&(mime, ext)| matching_mime(mime_types, mime).map(|found| (found, ext)))
+}
+
 /// Selects a text MIME type: UTF-8 first, then plain text/plain.
 fn select_text_mime(mime_types: &[String]) -> Option<&str> {
     mime_types
         .iter()
         .find(|mime| mime.eq_ignore_ascii_case("text/plain;charset=utf-8"))
-        .or_else(|| {
-            mime_types
-                .iter()
-                .find(|mime| mime.eq_ignore_ascii_case("text/plain"))
-        })
         .map(String::as_str)
+        .or_else(|| matching_mime(mime_types, "text/plain"))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(high), Some(low)) = (hex_value(input[i + 1]), hex_value(input[i + 2]))
+        {
+            out.push(high * 16 + low);
+            i += 3;
+            continue;
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = match rest.strip_prefix("localhost") {
+        Some(path) if path.starts_with('/') => path,
+        _ => rest,
+    };
+    if !rest.starts_with('/') {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&percent_decode(rest.as_bytes())).into_owned())
+}
+
+/// Parses `text/uri-list` (or `x-special/gnome-copied-files`) into local file paths.
+fn parse_uri_list(text: &str, gnome_format: bool) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if gnome_format
+            && index == 0
+            && (line.eq_ignore_ascii_case("copy") || line.eq_ignore_ascii_case("cut"))
+        {
+            continue;
+        }
+        if let Some(path) = file_uri_to_path(line)
+            && !paths.contains(&path)
+        {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn image_matches_signature(ext: &str, data: &[u8]) -> bool {
+    match ext {
+        "png" => data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "jpg" => data.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "webp" => data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP",
+        "bmp" => data.starts_with(b"BM"),
+        _ => false,
+    }
 }
 
 fn watcher_start_error(err: PasteError) -> Box<dyn Error> {
@@ -58,6 +167,7 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
     let mut watcher =
         Watcher::new(ClipboardType::Regular, Seat::Unspecified).map_err(watcher_start_error)?;
     let cancel_handle = watcher.cancel_handle();
+    let images_dir = db::images_dir();
 
     // signal-hook catches Ctrl+C/SIGTERM and wakes the watcher via the cancel pipe,
     // so next_event() returns Ok(None).
@@ -85,20 +195,74 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
                 mut offer,
                 ..
             } => {
-                // Ignore images, binary data, and other non-text MIME types.
+                // Copied files: text/uri-list (standard) or GNOME's custom format.
+                if let Some((mime, gnome_format)) = select_uri_mime(&mime_types) {
+                    match read_offer(&mut offer, mime, MAX_CLIPBOARD_BYTES) {
+                        Ok(Some(bytes)) => {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                let paths = parse_uri_list(&text, gnome_format);
+                                if !paths.is_empty() {
+                                    match db::create_files_entry(db, &paths) {
+                                        Ok(true) => println!(
+                                            "Saved file list entry ({} file(s))",
+                                            paths.len()
+                                        ),
+                                        Ok(false) => {}
+                                        Err(e) => eprintln!(
+                                            "Failed to save file list entry to the database: {e}"
+                                        ),
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            eprintln!(
+                                "Skipped clipboard entry: exceeds maximum size of {MAX_CLIPBOARD_BYTES} bytes"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            continue;
+                        }
+                    }
+                }
+
+                // Images and screenshots.
+                if let Some((mime, ext)) = select_image_mime(&mime_types) {
+                    match read_offer(&mut offer, mime, MAX_IMAGE_BYTES) {
+                        Ok(Some(bytes)) => {
+                            if !image_matches_signature(ext, &bytes) {
+                                eprintln!("Skipped image entry: payload does not match '{mime}'");
+                                continue;
+                            }
+                            match db::create_image_entry(db, &images_dir, &bytes, ext) {
+                                Ok(true) => {
+                                    println!("Saved image entry ({} bytes)", bytes.len())
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    eprintln!("Failed to save image entry to the database: {e}")
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            eprintln!(
+                                "Skipped image entry: exceeds maximum size of {MAX_IMAGE_BYTES} bytes"
+                            );
+                        }
+                        Err(e) => eprintln!("{e}"),
+                    }
+                    continue;
+                }
+
+                // Plain text.
                 let Some(mime) = select_text_mime(&mime_types) else {
                     continue;
                 };
 
-                let mut pipe = match offer.receive(mime) {
-                    Ok(pipe) => pipe,
-                    Err(e) => {
-                        eprintln!("Failed to request '{mime}' data from the clipboard: {e}");
-                        continue;
-                    }
-                };
-
-                let bytes = match read_limited(&mut pipe, MAX_CLIPBOARD_BYTES) {
+                let bytes = match read_offer(&mut offer, mime, MAX_CLIPBOARD_BYTES) {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
                         eprintln!(
@@ -107,7 +271,7 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
                         continue;
                     }
                     Err(e) => {
-                        eprintln!("Failed to read clipboard pipe ('{mime}'): {e}");
+                        eprintln!("{e}");
                         continue;
                     }
                 };
@@ -123,7 +287,7 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
                 }
 
                 match db::create_entry(db, &content) {
-                    Ok(true) => println!("Saved entry ({} chars)", content.chars().count()),
+                    Ok(true) => println!("Saved text entry ({} chars)", content.chars().count()),
                     Ok(false) => {} // Duplicate of the latest entry — skip.
                     Err(e) => eprintln!("Failed to save entry to the database: {e}"),
                 }
@@ -140,6 +304,10 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn mimes(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_owned()).collect()
+    }
 
     #[test]
     fn read_limited_accepts_input_at_limit() {
@@ -159,5 +327,72 @@ mod tests {
     fn read_limited_stops_at_limit_on_unbounded_input() {
         let result = read_limited(std::io::repeat(b'a'), 8).unwrap();
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn selects_mime_types() {
+        let offered = mimes(&[
+            "text/plain",
+            "text/uri-list;charset=utf-8",
+            "image/png",
+            "image/jpeg",
+        ]);
+        assert_eq!(
+            select_uri_mime(&offered),
+            Some(("text/uri-list;charset=utf-8", false))
+        );
+        assert_eq!(select_image_mime(&offered), Some(("image/png", "png")));
+        assert_eq!(select_text_mime(&offered), Some("text/plain"));
+
+        let png_only = mimes(&["image/png", "text/html"]);
+        assert!(select_uri_mime(&png_only).is_none());
+        assert_eq!(select_image_mime(&png_only), Some(("image/png", "png")));
+    }
+
+    #[test]
+    fn selects_gnome_copied_files_mime() {
+        let offered = mimes(&["x-special/gnome-copied-files", "text/plain"]);
+        assert_eq!(
+            select_uri_mime(&offered),
+            Some(("x-special/gnome-copied-files", true))
+        );
+    }
+
+    #[test]
+    fn parses_uri_list_and_decodes_percent_escapes() {
+        let text = "# comment\r\nfile:///home/user/a%20b.txt\r\nfile:///home/user/%D1%84%D0%B0%D0%B9%D0%BB\r\nhttps://example.com\r\n\r\n";
+        let paths = parse_uri_list(text, false);
+        assert_eq!(
+            paths,
+            vec![
+                "/home/user/a b.txt".to_owned(),
+                "/home/user/файл".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_gnome_copied_files_format() {
+        let text = "copy\nfile:///tmp/one\nfile:///tmp/two%20words\n";
+        let paths = parse_uri_list(text, true);
+        assert_eq!(
+            paths,
+            vec!["/tmp/one".to_owned(), "/tmp/two words".to_owned()]
+        );
+    }
+
+    #[test]
+    fn ignores_non_file_uris() {
+        assert!(parse_uri_list("https://example.com\nfile://otherhost/x\n", false).is_empty());
+    }
+
+    #[test]
+    fn checks_image_signatures() {
+        assert!(image_matches_signature("png", b"\x89PNG\r\n\x1a\nrest"));
+        assert!(!image_matches_signature("png", b"not png"));
+        assert!(image_matches_signature("jpg", &[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(image_matches_signature("webp", b"RIFF1234WEBPdata"));
+        assert!(image_matches_signature("bmp", b"BMdata"));
+        assert!(!image_matches_signature("webp", b"RIFF1234WAVE"));
     }
 }

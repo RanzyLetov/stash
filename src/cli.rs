@@ -47,11 +47,17 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
             let cleanup = db::cleanup_entries(&db)?;
             if cleanup.total_removed() > 0 {
                 println!(
-                    "Database cleanup: removed {} expired, {} over the limit ({} entries)",
+                    "Database cleanup: removed {} expired, {} over the limit ({} entries), {} over the image quota",
                     cleanup.expired_removed,
                     cleanup.overflow_removed,
-                    db::MAX_ENTRIES
+                    db::MAX_ENTRIES,
+                    cleanup.quota_removed
                 );
+            }
+
+            let orphan_images = db::cleanup_orphan_images(&db, &db::images_dir())?;
+            if orphan_images > 0 {
+                println!("Removed {orphan_images} orphaned image file(s)");
             }
 
             wayland::watch_clipboard(&db, &path)?;
@@ -116,7 +122,7 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
 
 fn usage() -> &'static str {
     "Usage:\n  \
-     stash                       watch the Wayland clipboard and save text\n  \
+     stash                       watch the Wayland clipboard and save text, files, and images\n  \
      stash --list                list all saved entries\n  \
      stash --get <start> <end>   print entries with indices in [start, end)\n  \
      stash --get-id <id>         print the entry with the given id\n  \
