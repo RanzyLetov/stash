@@ -18,7 +18,8 @@ History entries expire after two weeks. Startup cleanup removes expired entries,
 - **Consecutive duplicate detection.** A cached hash of the latest entry in the `last_hash` table is checked with a read transaction before taking the write lock or creating image files, avoiding deserialization of the previous entry for every clipboard event. Per-entry hashes in the `entry_hashes` table use image bytes for images and serialized content for other kinds.
 - **In-place database migration.** The database opens older layouts without a separate migration tool. It checks for legacy `u16` entry IDs read-only, recreates the entries table with `u64` keys, and creates or backfills missing metadata tables in a single write transaction.
 - **Multi-process database access.** The database is opened with redb's `ConcurrencyMode::MultiWriter`, allowing the watcher and CLI commands to share one database file with serialized write transactions. The redb page cache is capped at 16 MiB so the long-running watcher cannot grow its memory use up to redb's 1 GiB default.
-- **Metadata tables for cleanup.** Expiration timestamps are mirrored in an `expirations` table and image paths with sizes in an `images` table, so expiration checks, quota enforcement, orphan sweeps, and clearing avoid scanning and deserializing every entry or calling `fs::metadata` inside write transactions. Startup cleanup checks these tables read-only first and opens a write transaction only when work is needed.
+- **Metadata tables for cleanup and filtering.** Expiration timestamps are mirrored in an `expirations` table, image paths with sizes in an `images` table, and entry kinds in a `kinds` table, so expiration checks, quota enforcement, orphan sweeps, clearing, and kind-filtered reads avoid scanning and deserializing every entry or calling `fs::metadata` inside write transactions. Startup cleanup checks these tables read-only first and opens a write transaction only when work is needed.
+- **Kind-filtered CLI output.** `--list` and `--get` accept `--kind <text|files|images>`; kinds can be combined with commas, and `--get` applies its index range after filtering so it prints the newest matching entries.
 - **Crash-safe image handling.** Images are staged in a temporary file and renamed into place before the database transaction is committed. Failed or duplicate inserts remove the file, and an orphan sweep at watcher startup removes files that are not referenced by any entry.
 - **Graceful shutdown.** [signal-hook](https://github.com/vorner/signal-hook) listens for `SIGINT` and `SIGTERM` on a background thread and cancels the Wayland watcher through its cancel handle.
 - **Buffered CLI output and ordered reads.** Listings use `BufWriter`, reverse iteration for newest-first ordering, and range seeks to fetch indexed slices without buffering the whole table.
@@ -47,3 +48,19 @@ stash/
 
 - **`src/`** contains the Rust source split into four modules: [src/main.rs](src/main.rs) for process startup and error output, [src/cli.rs](src/cli.rs) for argument parsing and command dispatch, [src/db.rs](src/db.rs) for redb storage, migrations, cleanup, and previews, and [src/wayland.rs](src/wayland.rs) for the Wayland watcher, MIME handling, and signal integration.
 - **Runtime directories** are created outside the repository in the XDG cache location: `$XDG_CACHE_HOME/stash/clipboard.redb` for the database and `$XDG_CACHE_HOME/stash/images/` for stored images.
+
+## Usage
+
+```sh
+stash                                      # watch the clipboard
+stash --list                               # all entries
+stash --list --kind text                   # only text entries
+stash --list --kind files,images           # files and images together
+stash --get 0 20 --kind text               # newest 20 text entries
+stash --get 0 20 --kind files,images       # newest 20 files and images
+stash --get-id <id>                        # print one entry
+stash --delete <id>                        # delete one entry
+stash --clear                              # delete all entries
+```
+
+Without `--kind`, all entry kinds are included. For `--get`, indices are zero-based and follow the filtered newest-first list. `images` includes all stored images and screenshots.

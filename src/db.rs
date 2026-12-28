@@ -56,6 +56,10 @@ const EXPIRATIONS: TableDefinition<u64, u64> = TableDefinition::new("expirations
 const LAST_HASH: TableDefinition<u8, u64> = TableDefinition::new("last_hash");
 const ENTRY_HASHES: TableDefinition<u64, u64> = TableDefinition::new("entry_hashes");
 const IMAGES: TableDefinition<u64, &[u8]> = TableDefinition::new("images");
+const KINDS: TableDefinition<u64, u8> = TableDefinition::new("kinds");
+const KIND_CODE_TEXT: u8 = 0;
+const KIND_CODE_IMAGE: u8 = 1;
+const KIND_CODE_FILES: u8 = 2;
 const LAST_HASH_KEY: u8 = 0;
 const LEGACY_ENTRIES: TableDefinition<u16, &[u8]> = TableDefinition::new("entries");
 const DB_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
@@ -77,6 +81,65 @@ pub struct CleanupStats {
 impl CleanupStats {
     pub fn total_removed(&self) -> usize {
         self.expired_removed + self.overflow_removed + self.quota_removed
+    }
+}
+
+fn kind_code(kind: &str) -> u8 {
+    match kind {
+        KIND_TEXT => KIND_CODE_TEXT,
+        KIND_IMAGE => KIND_CODE_IMAGE,
+        KIND_FILES => KIND_CODE_FILES,
+        _ => u8::MAX,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindFilter(u8);
+
+impl KindFilter {
+    const TEXT: u8 = 1 << 0;
+    const IMAGE: u8 = 1 << 1;
+    const FILES: u8 = 1 << 2;
+    pub const ALL: Self = Self(Self::TEXT | Self::IMAGE | Self::FILES);
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let mut filter = Self(0);
+        for part in value.split(',') {
+            let name = part.trim();
+            let bit = match name {
+                "text" => Self::TEXT,
+                "image" | "images" => Self::IMAGE,
+                "files" => Self::FILES,
+                _ => {
+                    return Err(format!(
+                        "unknown kind '{name}' (expected text, files, or images)"
+                    ));
+                }
+            };
+            filter.0 |= bit;
+        }
+        if filter.0 == 0 {
+            return Err("empty kind filter (expected text, files, or images)".into());
+        }
+        Ok(filter)
+    }
+
+    pub fn is_all(self) -> bool {
+        self == Self::ALL
+    }
+
+    fn matches_code(self, code: u8) -> bool {
+        let bit = match code {
+            KIND_CODE_TEXT => Self::TEXT,
+            KIND_CODE_IMAGE => Self::IMAGE,
+            KIND_CODE_FILES => Self::FILES,
+            _ => return false,
+        };
+        self.0 & bit != 0
+    }
+
+    fn matches_kind(self, kind: &str) -> bool {
+        self.matches_code(kind_code(kind))
     }
 }
 
@@ -260,6 +323,7 @@ fn ensure_schema(db: &Database) -> Result<(), Box<dyn Error>> {
         expirations_missing,
         entry_hashes_missing,
         images_missing,
+        kinds_missing,
         last_hash_missing,
         has_cached_last_hash,
         has_entries,
@@ -268,6 +332,7 @@ fn ensure_schema(db: &Database) -> Result<(), Box<dyn Error>> {
         let expirations_missing = table_missing(read_txn.open_table(EXPIRATIONS))?;
         let entry_hashes_missing = table_missing(read_txn.open_table(ENTRY_HASHES))?;
         let images_missing = table_missing(read_txn.open_table(IMAGES))?;
+        let kinds_missing = table_missing(read_txn.open_table(KINDS))?;
         let (last_hash_missing, has_cached_last_hash) = match read_txn.open_table(LAST_HASH) {
             Ok(table) => (false, table.get(LAST_HASH_KEY)?.is_some()),
             Err(TableError::TableDoesNotExist(_)) => (true, false),
@@ -282,6 +347,7 @@ fn ensure_schema(db: &Database) -> Result<(), Box<dyn Error>> {
             expirations_missing,
             entry_hashes_missing,
             images_missing,
+            kinds_missing,
             last_hash_missing,
             has_cached_last_hash,
             has_entries,
@@ -292,6 +358,7 @@ fn ensure_schema(db: &Database) -> Result<(), Box<dyn Error>> {
     if !expirations_missing
         && !entry_hashes_missing
         && !images_missing
+        && !kinds_missing
         && !last_hash_missing
         && !need_last_hash_refresh
     {
@@ -304,15 +371,19 @@ fn ensure_schema(db: &Database) -> Result<(), Box<dyn Error>> {
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
         let entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
         let mut images = write_txn.open_table(IMAGES)?;
+        let mut kinds = write_txn.open_table(KINDS)?;
         let mut last_hash = write_txn.open_table(LAST_HASH)?;
 
-        if expirations_missing || images_missing {
+        if expirations_missing || images_missing || kinds_missing {
             for item in entries.iter()? {
                 let (key, value) = item?;
                 let id = key.value();
                 let entry: Entry = postcard::from_bytes(value.value())?;
                 if expirations_missing {
                     expirations.insert(id, entry.expires_at)?;
+                }
+                if kinds_missing {
+                    kinds.insert(id, kind_code(&entry.kind))?;
                 }
                 if images_missing && entry.kind == KIND_IMAGE {
                     let size = fs::metadata(&entry.content)
@@ -520,6 +591,7 @@ fn create_entry_kind(
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
         let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let mut entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
+        let mut kinds = write_txn.open_table(KINDS)?;
 
         let last_hash = match last_hash_table.get(LAST_HASH_KEY)? {
             Some(value) => Some(value.value()),
@@ -548,6 +620,7 @@ fn create_entry_kind(
             table.insert(id, bytes.as_slice())?;
             expirations.insert(id, expires_at)?;
             entry_hashes.insert(id, hash)?;
+            kinds.insert(id, kind_code(kind))?;
             last_hash_table.insert(LAST_HASH_KEY, hash)?;
             if let Some(meta) = image_meta {
                 let mut images = write_txn.open_table(IMAGES)?;
@@ -678,6 +751,7 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
         let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let mut entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
         let mut images = write_txn.open_table(IMAGES)?;
+        let mut kinds = write_txn.open_table(KINDS)?;
 
         {
             let expired = expirations.extract_if(.., |_, expires_at| expires_at <= now)?;
@@ -689,6 +763,7 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
                 }
                 table.remove(id)?;
                 entry_hashes.remove(id)?;
+                kinds.remove(id)?;
                 stats.expired_removed += 1;
             }
         }
@@ -705,6 +780,7 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
                 }
                 table.remove(id)?;
                 entry_hashes.remove(id)?;
+                kinds.remove(id)?;
                 stats.overflow_removed += 1;
             }
         }
@@ -727,6 +803,7 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
             table.remove(id)?;
             expirations.remove(id)?;
             entry_hashes.remove(id)?;
+            kinds.remove(id)?;
             removed_image_paths.push(meta.path);
             total_image_bytes = total_image_bytes.saturating_sub(size);
             stats.quota_removed += 1;
@@ -769,12 +846,14 @@ pub fn delete_entry(db: &Database, id: u64) -> Result<bool, Box<dyn Error>> {
         let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let mut entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
         let mut images = write_txn.open_table(IMAGES)?;
+        let mut kinds = write_txn.open_table(KINDS)?;
         let was_last = table.last()?.map(|(key, _)| key.value()) == Some(id);
         let removed = table.remove(id)?.is_some();
         let mut image_path = None;
         if removed {
             expirations.remove(id)?;
             entry_hashes.remove(id)?;
+            kinds.remove(id)?;
             image_path = take_image_meta(&mut images, id)?.map(|meta| meta.path);
             if was_last {
                 refresh_last_hash(&table, &entry_hashes, &mut last_hash_table)?;
@@ -813,6 +892,7 @@ pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
         let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let mut entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
         let mut images = write_txn.open_table(IMAGES)?;
+        let mut kinds = write_txn.open_table(KINDS)?;
         let removed = table.len()? as usize;
         let mut paths = Vec::new();
         if removed > 0 {
@@ -826,6 +906,7 @@ pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
             last_hash_table.retain(|_, _| false)?;
             entry_hashes.retain(|_, _| false)?;
             images.retain(|_, _| false)?;
+            kinds.retain(|_, _| false)?;
         }
         (removed, paths)
     };
@@ -960,6 +1041,12 @@ fn write_full_content<W: Write>(out: &mut W, entry: &Entry) -> io::Result<()> {
     out.write_all(entry.content.as_bytes())
 }
 
+fn write_entry_line<W: Write>(out: &mut W, entry: &Entry) -> io::Result<()> {
+    write!(out, "{}::", entry.id)?;
+    write_full_content(out, entry)?;
+    out.write_all(b"\n")
+}
+
 fn entry_preview(entry: &Entry) -> String {
     match entry.kind.as_str() {
         KIND_IMAGE => preview_oneline(&format!("[Image] {}", entry.content)),
@@ -973,22 +1060,30 @@ fn entry_preview(entry: &Entry) -> String {
 }
 
 /// Prints all entries newest first and returns how many were printed.
-pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
-    let read_txn = db.begin_read()?;
-    let table = match read_txn.open_table(ENTRIES) {
-        Ok(table) => table,
-        Err(TableError::TableDoesNotExist(_)) => return Ok(0),
-        Err(e) => return Err(e.into()),
-    };
-
+pub fn get_all_entries(db: &ReadOnlyDatabase, filter: KindFilter) -> Result<usize, Box<dyn Error>> {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     let mut count = 0;
-    for item in table.iter()?.rev() {
-        let (_, value) = item?;
-        let entry: Entry = postcard::from_bytes(value.value())?;
-        writeln!(out, "{}\t{}", entry.id, entry_preview(&entry))?;
-        count += 1;
+
+    if filter.is_all() {
+        let read_txn = db.begin_read()?;
+        let table = match read_txn.open_table(ENTRIES) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        for item in table.iter()?.rev() {
+            let (_, value) = item?;
+            let entry: Entry = postcard::from_bytes(value.value())?;
+            writeln!(out, "{}\t{}", entry.id, entry_preview(&entry))?;
+            count += 1;
+        }
+    } else {
+        for_each_filtered_entry(db, filter, 0, usize::MAX, |entry| {
+            writeln!(out, "{}\t{}", entry.id, entry_preview(&entry))?;
+            count += 1;
+            Ok(())
+        })?;
     }
     out.flush()?;
 
@@ -1033,14 +1128,17 @@ where
     Ok(())
 }
 
-/// Prints entries by indices in the half-open range [start, end) (start included,
-/// end excluded). Indexing is 0-based and follows the same newest-first order as
-/// `--list`: e.g. `--get 0 20` prints the 20 newest entries.
-pub fn get_entries_range(
+fn for_each_filtered_entry(
     db: &ReadOnlyDatabase,
+    filter: KindFilter,
     start: usize,
     end: usize,
+    mut f: impl FnMut(Entry) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
+    if start >= end {
+        return Ok(());
+    }
+
     let read_txn = db.begin_read()?;
     let table = match read_txn.open_table(ENTRIES) {
         Ok(table) => table,
@@ -1048,14 +1146,81 @@ pub fn get_entries_range(
         Err(e) => return Err(e.into()),
     };
 
+    let mut position = 0usize;
+    match read_txn.open_table(KINDS) {
+        Ok(kinds) => {
+            for item in kinds.iter()?.rev() {
+                if position >= end {
+                    break;
+                }
+                let (key, code) = item?;
+                if !filter.matches_code(code.value()) {
+                    continue;
+                }
+                let id = key.value();
+                let Some(value) = table.get(id)? else {
+                    continue;
+                };
+                if position < start {
+                    position += 1;
+                    continue;
+                }
+                position += 1;
+                let entry: Entry = postcard::from_bytes(value.value())?;
+                f(entry)?;
+            }
+        }
+        Err(TableError::TableDoesNotExist(_)) => {
+            for item in table.iter()?.rev() {
+                if position >= end {
+                    break;
+                }
+                let (_, value) = item?;
+                let entry: Entry = postcard::from_bytes(value.value())?;
+                if !filter.matches_kind(&entry.kind) {
+                    continue;
+                }
+                if position < start {
+                    position += 1;
+                    continue;
+                }
+                position += 1;
+                f(entry)?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Prints entries by indices in the half-open range [start, end) (start included,
+/// end excluded). Indexing is 0-based and follows the same newest-first order as
+/// `--list`: e.g. `--get 0 20` prints the 20 newest entries.
+pub fn get_entries_range(
+    db: &ReadOnlyDatabase,
+    start: usize,
+    end: usize,
+    filter: KindFilter,
+) -> Result<(), Box<dyn Error>> {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    for_each_entry_in_range(&table, start, end, |entry| {
-        write!(out, "{}::", entry.id)?;
-        write_full_content(&mut out, &entry)?;
-        out.write_all(b"\n")?;
-        Ok(())
-    })?;
+    if filter.is_all() {
+        let read_txn = db.begin_read()?;
+        let table = match read_txn.open_table(ENTRIES) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for_each_entry_in_range(&table, start, end, |entry| {
+            write_entry_line(&mut out, &entry)?;
+            Ok(())
+        })?;
+    } else {
+        for_each_filtered_entry(db, filter, start, end, |entry| {
+            write_entry_line(&mut out, &entry)?;
+            Ok(())
+        })?;
+    }
     out.flush()?;
 
     Ok(())
@@ -1077,9 +1242,7 @@ pub fn get_entry_by_id(db: &ReadOnlyDatabase, id: u64) -> Result<bool, Box<dyn E
     let entry: Entry = postcard::from_bytes(value.value())?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    write!(out, "{}::", entry.id)?;
-    write_full_content(&mut out, &entry)?;
-    out.write_all(b"\n")?;
+    write_entry_line(&mut out, &entry)?;
     out.flush()?;
 
     Ok(true)
@@ -1103,10 +1266,12 @@ mod tests {
             let mut table = write_txn.open_table(ENTRIES).unwrap();
             let mut expirations = write_txn.open_table(EXPIRATIONS).unwrap();
             let mut images = write_txn.open_table(IMAGES).unwrap();
+            let mut kinds = write_txn.open_table(KINDS).unwrap();
             for entry in entries {
                 let bytes = postcard::to_allocvec(entry).unwrap();
                 table.insert(entry.id, bytes.as_slice()).unwrap();
                 expirations.insert(entry.id, entry.expires_at).unwrap();
+                kinds.insert(entry.id, kind_code(&entry.kind)).unwrap();
                 if entry.kind == KIND_IMAGE {
                     let size = fs::metadata(&entry.content)
                         .map(|metadata| metadata.len())
@@ -1142,6 +1307,20 @@ mod tests {
         }
     }
 
+    fn make_kind_entry(id: u64, kind: &str, expires_at: u64) -> Entry {
+        let content = match kind {
+            KIND_IMAGE => format!("/tmp/image-{id}.png"),
+            KIND_FILES => serde_json::to_string(&[format!("/tmp/file-{id}")]).unwrap(),
+            _ => format!("value-{id}"),
+        };
+        Entry {
+            id,
+            kind: String::from(kind),
+            content,
+            expires_at,
+        }
+    }
+
     #[test]
     fn cache_dir_prefers_absolute_xdg_cache_home() {
         let path = cache_dir_from(
@@ -1166,6 +1345,30 @@ mod tests {
     fn cache_dir_falls_back_to_temp_dir() {
         let path = cache_dir_from(None, None, Path::new("/tmp"));
         assert_eq!(path, PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn kind_filter_parses_aliases_and_rejects_invalid_values() {
+        assert!(KindFilter::parse("text").unwrap().matches_kind(KIND_TEXT));
+        assert!(
+            KindFilter::parse("files,images")
+                .unwrap()
+                .matches_kind(KIND_IMAGE)
+        );
+        assert!(
+            KindFilter::parse("image, files")
+                .unwrap()
+                .matches_kind(KIND_FILES)
+        );
+        assert!(
+            KindFilter::parse("text,image")
+                .unwrap()
+                .matches_kind(KIND_IMAGE)
+        );
+
+        assert!(KindFilter::parse("").is_err());
+        assert!(KindFilter::parse("video").is_err());
+        assert!(KindFilter::parse("text,video").is_err());
     }
 
     #[test]
@@ -1308,6 +1511,8 @@ mod tests {
                 last_hash.get(LAST_HASH_KEY).unwrap().unwrap().value(),
                 content_hash("value-7")
             );
+            let kinds = read_txn.open_table(KINDS).unwrap();
+            assert_eq!(kinds.get(7).unwrap().unwrap().value(), KIND_CODE_TEXT);
         }
 
         assert_eq!(clear_entries(&db).unwrap(), 1);
@@ -1315,8 +1520,126 @@ mod tests {
         let read_txn = db.begin_read().unwrap();
         let expirations = read_txn.open_table(EXPIRATIONS).unwrap();
         assert!(expirations.get(7).unwrap().is_none());
+        let kinds = read_txn.open_table(KINDS).unwrap();
+        assert!(kinds.get(7).unwrap().is_none());
 
+        drop(kinds);
         drop(expirations);
+        drop(read_txn);
+        drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn filtered_entries_apply_kind_before_range() {
+        let path = temp_db_path("filtered-range");
+        let db = open_db(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        insert_entries(
+            &db,
+            &[
+                make_kind_entry(1, KIND_TEXT, expires_at),
+                make_kind_entry(2, KIND_IMAGE, expires_at),
+                make_kind_entry(3, KIND_FILES, expires_at),
+                make_kind_entry(4, KIND_TEXT, expires_at),
+                make_kind_entry(5, KIND_IMAGE, expires_at),
+                make_kind_entry(6, KIND_FILES, expires_at),
+            ],
+        );
+        drop(db);
+
+        let reader = open_db_read_only(&path).unwrap().unwrap();
+        let text = KindFilter::parse("text").unwrap();
+        let mut ids = Vec::new();
+        for_each_filtered_entry(&reader, text, 0, 2, |entry| {
+            ids.push(entry.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, vec![4, 1]);
+
+        let files_images = KindFilter::parse("files,images").unwrap();
+        let mut ids = Vec::new();
+        for_each_filtered_entry(&reader, files_images, 0, 2, |entry| {
+            ids.push(entry.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, vec![6, 5]);
+
+        let mut ids = Vec::new();
+        for_each_filtered_entry(&reader, files_images, 1, 4, |entry| {
+            ids.push(entry.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, vec![5, 3, 2]);
+
+        drop(reader);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn filtered_entries_fall_back_when_kinds_table_is_missing() {
+        let path = temp_db_path("filtered-fallback");
+        let expires_at = get_timestamp() + 100_000;
+        {
+            let db = Database::create(&path).unwrap();
+            let write_txn = db.begin_write().unwrap();
+            {
+                let mut table = write_txn.open_table(ENTRIES).unwrap();
+                for entry in [
+                    make_kind_entry(1, KIND_TEXT, expires_at),
+                    make_kind_entry(2, KIND_IMAGE, expires_at),
+                    make_kind_entry(3, KIND_TEXT, expires_at),
+                ] {
+                    let bytes = postcard::to_allocvec(&entry).unwrap();
+                    table.insert(entry.id, bytes.as_slice()).unwrap();
+                }
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let reader = open_db_read_only(&path).unwrap().unwrap();
+        let filter = KindFilter::parse("text").unwrap();
+        let mut ids = Vec::new();
+        for_each_filtered_entry(&reader, filter, 0, 10, |entry| {
+            ids.push(entry.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, vec![3, 1]);
+
+        drop(reader);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn delete_and_clear_remove_kind_index_entries() {
+        let path = temp_db_path("kind-index-cleanup");
+        let db = open_db(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        insert_entries(
+            &db,
+            &[
+                make_kind_entry(1, KIND_TEXT, expires_at),
+                make_kind_entry(2, KIND_FILES, expires_at),
+            ],
+        );
+
+        assert!(delete_entry(&db, 1).unwrap());
+        {
+            let read_txn = db.begin_read().unwrap();
+            let kinds = read_txn.open_table(KINDS).unwrap();
+            assert!(kinds.get(1).unwrap().is_none());
+            assert_eq!(kinds.get(2).unwrap().unwrap().value(), KIND_CODE_FILES);
+        }
+
+        assert_eq!(clear_entries(&db).unwrap(), 1);
+        let read_txn = db.begin_read().unwrap();
+        let kinds = read_txn.open_table(KINDS).unwrap();
+        assert!(kinds.iter().unwrap().next().is_none());
+        drop(kinds);
         drop(read_txn);
         drop(db);
         let _ = fs::remove_file(path);
@@ -1458,6 +1781,16 @@ mod tests {
         assert_eq!(stats.expired_removed, 2);
         assert_eq!(stats.overflow_removed, 0);
         assert_eq!(remaining_ids(&db), vec![2]);
+        let read_txn = db.begin_read().unwrap();
+        let kinds = read_txn.open_table(KINDS).unwrap();
+        let ids: Vec<u64> = kinds
+            .iter()
+            .unwrap()
+            .map(|item| item.unwrap().0.value())
+            .collect();
+        assert_eq!(ids, vec![2]);
+        drop(kinds);
+        drop(read_txn);
 
         drop(db);
         let _ = fs::remove_file(path);
@@ -1670,6 +2003,12 @@ mod tests {
         assert!(!images.join("1.png").exists());
         assert!(images.join("2.png").exists());
         assert!(images.join("3.png").exists());
+        let read_txn = db.begin_read().unwrap();
+        let kinds = read_txn.open_table(KINDS).unwrap();
+        assert!(kinds.get(1).unwrap().is_none());
+        assert_eq!(kinds.get(2).unwrap().unwrap().value(), KIND_CODE_IMAGE);
+        drop(kinds);
+        drop(read_txn);
 
         drop(db);
         let _ = fs::remove_file(path);
@@ -1692,6 +2031,13 @@ mod tests {
         assert_eq!(ids.len(), 705);
         assert_eq!(ids.first(), Some(&301));
         assert_eq!(ids.last(), Some(&1005));
+        let read_txn = db.begin_read().unwrap();
+        let kinds = read_txn.open_table(KINDS).unwrap();
+        assert!(kinds.get(300).unwrap().is_none());
+        assert_eq!(kinds.get(301).unwrap().unwrap().value(), KIND_CODE_TEXT);
+        assert_eq!(kinds.len().unwrap(), 705);
+        drop(kinds);
+        drop(read_txn);
 
         drop(db);
         let _ = fs::remove_file(path);
