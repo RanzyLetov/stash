@@ -52,7 +52,7 @@ stash/
 ## Usage
 
 ```sh
-stash                                      # watch the clipboard
+stash --daemon                             # watch the clipboard
 stash --list                               # all entries
 stash --list --kind text                   # only text entries
 stash --list --kind files,images           # files and images together
@@ -63,4 +63,4 @@ stash --delete <id>                        # delete one entry
 stash --clear                              # delete all entries
 ```
 
-Without `--kind`, all entry kinds are included. For `--get`, indices are zero-based and follow the filtered newest-first list. `images` includes all stored images and screenshots.
+The clipboard watcher starts only with `--daemon`; running `stash` without arguments prints the usage text. Without `--kind`, all entry kinds are included. For `--get`, indices are zero-based and follow the filtered newest-first list. `images` includes all stored images and screenshots.

@@ -26,8 +26,9 @@ pub fn parse(args: &[String]) -> Result<Command, Box<dyn Error>> {
     const GET_USAGE: &str = "usage: stash --get <start> <end> [--kind <text|files|images>]";
 
     match args {
-        // No flags — run the background clipboard watcher.
-        [] => Ok(Command::Watch),
+        [] => Ok(Command::Help),
+        [flag] if flag == "--daemon" => Ok(Command::Watch),
+        [flag, ..] if flag == "--daemon" => Err("usage: stash --daemon".into()),
         [flag, rest @ ..] if flag == "--list" => {
             let filter = parse_kind_option(rest, LIST_USAGE)?;
             Ok(Command::List { filter })
@@ -155,7 +156,7 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
 
 fn usage() -> &'static str {
     "Usage:\n  \
-     stash                       watch the Wayland clipboard and save text, files, and images\n  \
+     stash --daemon              watch the Wayland clipboard and save text, files, and images\n  \
      stash --list [--kind <text|files|images>]                list saved entries\n  \
      stash --get <start> <end> [--kind <text|files|images>]   print entries with indices in [start, end)\n  \
      stash --get-id <id>         print the entry with the given id\n  \
@@ -181,6 +182,16 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn daemon_requires_explicit_flag() {
+        assert!(matches!(parse(&args(&[])).unwrap(), Command::Help));
+        assert!(matches!(
+            parse(&args(&["--daemon"])).unwrap(),
+            Command::Watch
+        ));
+        assert!(parse(&args(&["--daemon", "extra"])).is_err());
     }
 
     #[test]
