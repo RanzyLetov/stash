@@ -1049,11 +1049,14 @@ fn write_entry_line<W: Write>(out: &mut W, entry: &Entry) -> io::Result<()> {
 
 fn entry_preview(entry: &Entry) -> String {
     match entry.kind.as_str() {
-        KIND_IMAGE => preview_oneline(&format!("[Image] {}", entry.content)),
+        KIND_IMAGE => preview_oneline(&entry.content),
         KIND_FILES => {
             let paths = files_from_content(&entry.content);
-            let summary = format!("[Files] ({}): {}", paths.len(), paths.join(", "));
-            preview_oneline(&summary)
+            if paths.is_empty() {
+                preview_oneline(&entry.content)
+            } else {
+                preview_oneline(&paths.join(", "))
+            }
         }
         _ => preview_oneline(&entry.content),
     }
@@ -1872,7 +1875,8 @@ mod tests {
         assert!(Path::new(&entry.content).is_file());
         let files = fs::read_dir(&images).unwrap().count();
         assert_eq!(files, 1);
-        assert!(entry_preview(&entry).starts_with("[Image] "));
+        assert_eq!(entry_preview(&entry), preview_oneline(&entry.content));
+        assert!(!entry_preview(&entry).starts_with("[Image]"));
 
         drop(value);
         drop(table);
@@ -1963,10 +1967,7 @@ mod tests {
         let mut content = Vec::new();
         write_full_content(&mut content, &entry).unwrap();
         assert_eq!(String::from_utf8(content).unwrap(), paths.join("\n"));
-        assert_eq!(
-            entry_preview(&entry),
-            "[Files] (2): /tmp/a b.txt, /tmp/файл"
-        );
+        assert_eq!(entry_preview(&entry), "/tmp/a b.txt, /tmp/файл");
 
         drop(value);
         drop(table);
