@@ -514,6 +514,44 @@ pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
     Ok(count)
 }
 
+fn for_each_entry_in_range<T>(
+    table: &T,
+    start: usize,
+    end: usize,
+    mut f: impl FnMut(Entry) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>>
+where
+    T: ReadableTable<u64, &'static [u8]> + ReadableTableMetadata,
+{
+    let len = table.len()? as usize;
+    if start >= len || start >= end {
+        return Ok(());
+    }
+    let end = end.min(len);
+    let count = end - start;
+
+    // Index `start` in newest-first order is ascending index `len - 1 - start`.
+    // Seek to that boundary from whichever end is closer, then walk backwards.
+    let ascending_index = len - 1 - start;
+    let boundary = if start <= ascending_index {
+        table.iter()?.rev().nth(start)
+    } else {
+        table.iter()?.nth(ascending_index)
+    };
+    let Some(boundary) = boundary else {
+        return Ok(());
+    };
+    let boundary_key = boundary?.0.value();
+
+    for item in table.range(..=boundary_key)?.rev().take(count) {
+        let (_, value) = item?;
+        let entry: Entry = postcard::from_bytes(value.value())?;
+        f(entry)?;
+    }
+
+    Ok(())
+}
+
 /// Prints entries by indices in the half-open range [start, end) (start included,
 /// end excluded). Indexing is 0-based and follows the same newest-first order as
 /// `--list`: e.g. `--get 0 20` prints the 20 newest entries.
@@ -531,11 +569,10 @@ pub fn get_entries_range(
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    for item in table.iter()?.rev().skip(start).take(end - start) {
-        let (_, value) = item?;
-        let entry: Entry = postcard::from_bytes(value.value())?;
+    for_each_entry_in_range(&table, start, end, |entry| {
         writeln!(out, "{}::{}", entry.id, entry.content)?;
-    }
+        Ok(())
+    })?;
     out.flush()?;
 
     Ok(())
@@ -785,6 +822,49 @@ mod tests {
         drop(expirations);
         drop(read_txn);
         drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn entries_range_seeks_boundary_and_preserves_order() {
+        let path = temp_db_path("range-seek");
+        let db = open_db(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        let entries: Vec<Entry> = (1..=5).map(|id| make_entry(id, expires_at)).collect();
+        insert_entries(&db, &entries);
+        drop(db);
+
+        let reader = open_db_read_only(&path).unwrap().unwrap();
+        let read_txn = reader.begin_read().unwrap();
+        let table = read_txn.open_table(ENTRIES).unwrap();
+
+        let mut ids = Vec::new();
+        for_each_entry_in_range(&table, 1, 4, |entry| {
+            ids.push(entry.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, vec![4, 3, 2]);
+
+        let mut ids = Vec::new();
+        for_each_entry_in_range(&table, 3, 10, |entry| {
+            ids.push(entry.id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, vec![2, 1]);
+
+        let mut ids = Vec::new();
+        for_each_entry_in_range(&table, 5, 8, |entry| {
+            ids.push(entry.id);
+            Ok(())
+        })
+        .unwrap();
+        assert!(ids.is_empty());
+
+        drop(table);
+        drop(read_txn);
+        drop(reader);
         let _ = fs::remove_file(path);
     }
 
