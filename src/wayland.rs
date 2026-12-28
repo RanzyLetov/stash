@@ -13,8 +13,10 @@ const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024; // 1 MiB
 
 /// Reads the clipboard payload, returning `None` if it exceeds `limit` bytes.
 fn read_limited(reader: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::new();
-    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity(limit.saturating_add(1));
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         Ok(None)
     } else {
@@ -150,6 +152,12 @@ mod tests {
     fn read_limited_rejects_input_over_limit() {
         let data = vec![b'a'; 9];
         let result = read_limited(Cursor::new(data), 8).unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn read_limited_stops_at_limit_on_unbounded_input() {
+        let result = read_limited(std::io::repeat(b'a'), 8).unwrap();
         assert_eq!(result, None);
     }
 }
