@@ -2,6 +2,7 @@ use crate::db;
 use redb::Database;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+use std::collections::HashSet;
 use std::error::Error;
 use std::io::Read;
 use std::path::Path;
@@ -21,7 +22,8 @@ const IMAGE_MIMES: [(&str, &str); 4] = [
 
 /// Reads the clipboard payload, returning `None` if it exceeds `limit` bytes.
 fn read_limited(reader: impl Read, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut bytes = Vec::with_capacity(limit.saturating_add(1));
+    let initial_capacity = limit.saturating_add(1).min(16 * 1024);
+    let mut bytes = Vec::with_capacity(initial_capacity);
     reader
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -116,6 +118,7 @@ fn file_uri_to_path(uri: &str) -> Option<String> {
 /// Parses `text/uri-list` (or `x-special/gnome-copied-files`) into local file paths.
 fn parse_uri_list(text: &str, gnome_format: bool) -> Vec<String> {
     let mut paths = Vec::new();
+    let mut seen = HashSet::new();
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -128,7 +131,7 @@ fn parse_uri_list(text: &str, gnome_format: bool) -> Vec<String> {
             continue;
         }
         if let Some(path) = file_uri_to_path(line)
-            && !paths.contains(&path)
+            && seen.insert(path.clone())
         {
             paths.push(path);
         }
@@ -143,6 +146,77 @@ fn image_matches_signature(ext: &str, data: &[u8]) -> bool {
         "webp" => data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP",
         "bmp" => data.starts_with(b"BM"),
         _ => false,
+    }
+}
+
+enum ImageSaveOutcome {
+    Saved(usize),
+    Duplicate,
+    TooLarge,
+    InvalidSignature,
+}
+
+fn save_image_offer(
+    db: &Database,
+    offer: &mut Offer<'_>,
+    mime: &str,
+    ext: &str,
+    limit: usize,
+    images_dir: &Path,
+) -> Result<ImageSaveOutcome, String> {
+    let mut pipe = offer
+        .receive(mime)
+        .map_err(|e| format!("failed to request '{mime}' data from the clipboard: {e}"))?;
+
+    // Read just enough bytes to check the format signature before touching disk.
+    let mut prefix = [0u8; 12];
+    let mut prefix_len = 0;
+    while prefix_len < prefix.len() {
+        let read = pipe
+            .read(&mut prefix[prefix_len..])
+            .map_err(|e| format!("failed to read clipboard pipe ('{mime}'): {e}"))?;
+        if read == 0 {
+            break;
+        }
+        prefix_len += read;
+        if prefix_len > limit {
+            return Ok(ImageSaveOutcome::TooLarge);
+        }
+    }
+    if !image_matches_signature(ext, &prefix[..prefix_len]) {
+        return Ok(ImageSaveOutcome::InvalidSignature);
+    }
+
+    let mut staged = db::StagedImage::create(images_dir, ext)
+        .map_err(|e| format!("Failed to create image file: {e}"))?;
+    staged
+        .write(&prefix[..prefix_len])
+        .map_err(|e| format!("Failed to write image file: {e}"))?;
+    let mut total = prefix_len;
+
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = pipe
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read clipboard pipe ('{mime}'): {e}"))?;
+        if read == 0 {
+            break;
+        }
+        total += read;
+        if total > limit {
+            return Ok(ImageSaveOutcome::TooLarge);
+        }
+        staged
+            .write(&buf[..read])
+            .map_err(|e| format!("Failed to write image file: {e}"))?;
+    }
+
+    match staged
+        .finish(db)
+        .map_err(|e| format!("Failed to save image entry to the database: {e}"))?
+    {
+        true => Ok(ImageSaveOutcome::Saved(total)),
+        false => Ok(ImageSaveOutcome::Duplicate),
     }
 }
 
@@ -231,26 +305,17 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
 
                 // Images and screenshots.
                 if let Some((mime, ext)) = select_image_mime(&mime_types) {
-                    match read_offer(&mut offer, mime, MAX_IMAGE_BYTES) {
-                        Ok(Some(bytes)) => {
-                            if !image_matches_signature(ext, &bytes) {
-                                eprintln!("Skipped image entry: payload does not match '{mime}'");
-                                continue;
-                            }
-                            match db::create_image_entry(db, &images_dir, &bytes, ext) {
-                                Ok(true) => {
-                                    println!("Saved image entry ({} bytes)", bytes.len())
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    eprintln!("Failed to save image entry to the database: {e}")
-                                }
-                            }
+                    match save_image_offer(db, &mut offer, mime, ext, MAX_IMAGE_BYTES, &images_dir)
+                    {
+                        Ok(ImageSaveOutcome::Saved(bytes)) => {
+                            println!("Saved image entry ({bytes} bytes)");
                         }
-                        Ok(None) => {
-                            eprintln!(
-                                "Skipped image entry: exceeds maximum size of {MAX_IMAGE_BYTES} bytes"
-                            );
+                        Ok(ImageSaveOutcome::Duplicate) => {}
+                        Ok(ImageSaveOutcome::TooLarge) => eprintln!(
+                            "Skipped image entry: exceeds maximum size of {MAX_IMAGE_BYTES} bytes"
+                        ),
+                        Ok(ImageSaveOutcome::InvalidSignature) => {
+                            eprintln!("Skipped image entry: payload does not match '{mime}'");
                         }
                         Err(e) => eprintln!("{e}"),
                     }
@@ -287,7 +352,7 @@ pub fn watch_clipboard(db: &Database, db_path: &Path) -> Result<(), Box<dyn Erro
                 }
 
                 match db::create_entry(db, &content) {
-                    Ok(true) => println!("Saved text entry ({} chars)", content.chars().count()),
+                    Ok(true) => println!("Saved text entry ({} bytes)", content.len()),
                     Ok(false) => {} // Duplicate of the latest entry — skip.
                     Err(e) => eprintln!("Failed to save entry to the database: {e}"),
                 }
@@ -368,6 +433,15 @@ mod tests {
                 "/home/user/a b.txt".to_owned(),
                 "/home/user/файл".to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn deduplicates_uri_list_paths() {
+        let text = "file:///tmp/a\nfile:///tmp/a\nfile:///tmp/b\n";
+        assert_eq!(
+            parse_uri_list(text, false),
+            vec!["/tmp/a".to_owned(), "/tmp/b".to_owned()]
         );
     }
 

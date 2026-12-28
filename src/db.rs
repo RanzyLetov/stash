@@ -23,6 +23,12 @@ pub struct Entry {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct ImageMeta {
+    path: String,
+    size: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct LegacyEntry {
     id: u16,
     kind: String,
@@ -49,8 +55,10 @@ const ENTRIES: TableDefinition<u64, &[u8]> = TableDefinition::new("entries");
 const EXPIRATIONS: TableDefinition<u64, u64> = TableDefinition::new("expirations");
 const LAST_HASH: TableDefinition<u8, u64> = TableDefinition::new("last_hash");
 const ENTRY_HASHES: TableDefinition<u64, u64> = TableDefinition::new("entry_hashes");
+const IMAGES: TableDefinition<u64, &[u8]> = TableDefinition::new("images");
 const LAST_HASH_KEY: u8 = 0;
 const LEGACY_ENTRIES: TableDefinition<u16, &[u8]> = TableDefinition::new("entries");
+const DB_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
 const LIFETIME: u64 = 1209600; // 2 week
 
@@ -128,22 +136,28 @@ fn db_open_error(path: &Path, err: redb::DatabaseError) -> Box<dyn Error> {
     db_error(path, err)
 }
 
+// MultiWriter lets the watcher and CLI commands open the database concurrently;
+// redb serializes write transactions across processes. Cap the page cache so the
+// long-running watcher cannot grow its memory use up to redb's 1 GiB default.
+fn database_builder() -> redb::Builder {
+    let mut builder = Database::builder();
+    builder
+        .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+        .set_cache_size(DB_CACHE_BYTES);
+    builder
+}
+
 pub fn open_db(path: &Path) -> Result<Database, Box<dyn Error>> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| db_error(path, e))?;
     }
 
-    // MultiWriter lets the watcher and CLI commands open the database concurrently;
-    // redb serializes write transactions across processes.
-    let db = Database::builder()
-        .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+    let db = database_builder()
         .create(path)
         .map_err(|e| db_open_error(path, e))?;
 
     migrate_legacy_entries(&db)?;
-    ensure_expirations_table(&db)?;
-    ensure_entry_hashes_table(&db)?;
-    ensure_last_hash_table(&db)?;
+    ensure_schema(&db)?;
     Ok(db)
 }
 
@@ -158,6 +172,43 @@ fn kind_bytes_hash(kind: &str, bytes: &[u8]) -> u64 {
     kind.hash(&mut hasher);
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+struct ImageHasher {
+    hasher: DefaultHasher,
+    len: u64,
+}
+
+impl ImageHasher {
+    fn new() -> Self {
+        let mut hasher = DefaultHasher::new();
+        KIND_IMAGE.hash(&mut hasher);
+        Self { hasher, len: 0 }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.hasher.write(bytes);
+        self.len += bytes.len() as u64;
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn finish(&mut self) -> u64 {
+        let mut hasher = std::mem::take(&mut self.hasher);
+        hasher.write_u64(self.len);
+        hasher.finish()
+    }
+}
+
+fn latest_hash(db: &Database) -> Result<Option<u64>, Box<dyn Error>> {
+    let read_txn = db.begin_read()?;
+    match read_txn.open_table(LAST_HASH) {
+        Ok(table) => Ok(table.get(LAST_HASH_KEY)?.map(|value| value.value())),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn entry_hash(entry: &Entry, entry_hashes: &Table<u64, u64>) -> Result<u64, Box<dyn Error>> {
@@ -185,78 +236,102 @@ fn refresh_last_hash(
     Ok(())
 }
 
-/// Builds or repairs the cached hash of the latest entry.
-fn ensure_last_hash_table(db: &Database) -> Result<(), Box<dyn Error>> {
-    {
+fn insert_image_meta(
+    images: &mut Table<u64, &[u8]>,
+    id: u64,
+    meta: ImageMeta,
+) -> Result<(), Box<dyn Error>> {
+    let bytes = postcard::to_allocvec(&meta)?;
+    images.insert(id, bytes.as_slice())?;
+    Ok(())
+}
+
+fn table_missing<T>(result: Result<T, TableError>) -> Result<bool, Box<dyn Error>> {
+    match result {
+        Ok(_) => Ok(false),
+        Err(TableError::TableDoesNotExist(_)) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Creates missing metadata tables and repairs them in one transaction.
+fn ensure_schema(db: &Database) -> Result<(), Box<dyn Error>> {
+    let (
+        expirations_missing,
+        entry_hashes_missing,
+        images_missing,
+        last_hash_missing,
+        has_cached_last_hash,
+        has_entries,
+    ) = {
         let read_txn = db.begin_read()?;
-        let has_cached_hash = match read_txn.open_table(LAST_HASH) {
-            Ok(table) => table.get(LAST_HASH_KEY)?.is_some(),
-            Err(TableError::TableDoesNotExist(_)) => false,
+        let expirations_missing = table_missing(read_txn.open_table(EXPIRATIONS))?;
+        let entry_hashes_missing = table_missing(read_txn.open_table(ENTRY_HASHES))?;
+        let images_missing = table_missing(read_txn.open_table(IMAGES))?;
+        let (last_hash_missing, has_cached_last_hash) = match read_txn.open_table(LAST_HASH) {
+            Ok(table) => (false, table.get(LAST_HASH_KEY)?.is_some()),
+            Err(TableError::TableDoesNotExist(_)) => (true, false),
             Err(e) => return Err(e.into()),
         };
-        if has_cached_hash {
-            return Ok(());
-        }
-
         let has_entries = match read_txn.open_table(ENTRIES) {
             Ok(table) => table.last()?.is_some(),
             Err(TableError::TableDoesNotExist(_)) => false,
             Err(e) => return Err(e.into()),
         };
-        if !has_entries {
-            return Ok(());
-        }
-    }
+        (
+            expirations_missing,
+            entry_hashes_missing,
+            images_missing,
+            last_hash_missing,
+            has_cached_last_hash,
+            has_entries,
+        )
+    };
 
-    let write_txn = db.begin_write()?;
+    let need_last_hash_refresh = has_entries && (!has_cached_last_hash || last_hash_missing);
+    if !expirations_missing
+        && !entry_hashes_missing
+        && !images_missing
+        && !last_hash_missing
+        && !need_last_hash_refresh
     {
-        let entries = write_txn.open_table(ENTRIES)?;
-        let entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
-        let mut last_hash = write_txn.open_table(LAST_HASH)?;
-        refresh_last_hash(&entries, &entry_hashes, &mut last_hash)?;
-    }
-    write_txn.commit()?;
-    Ok(())
-}
-
-/// Creates the per-entry hash table for databases that predate it.
-fn ensure_entry_hashes_table(db: &Database) -> Result<(), Box<dyn Error>> {
-    {
-        let read_txn = db.begin_read()?;
-        match read_txn.open_table(ENTRY_HASHES) {
-            Ok(_) => return Ok(()),
-            Err(TableError::TableDoesNotExist(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    let write_txn = db.begin_write()?;
-    {
-        write_txn.open_table(ENTRY_HASHES)?;
-    }
-    write_txn.commit()?;
-    Ok(())
-}
-
-/// Creates the expiration metadata table for databases that predate it.
-fn ensure_expirations_table(db: &Database) -> Result<(), Box<dyn Error>> {
-    {
-        let read_txn = db.begin_read()?;
-        match read_txn.open_table(EXPIRATIONS) {
-            Ok(_) => return Ok(()),
-            Err(TableError::TableDoesNotExist(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
+        return Ok(());
     }
 
     let write_txn = db.begin_write()?;
     {
         let entries = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
-        for item in entries.iter()? {
-            let (key, value) = item?;
-            let entry: Entry = postcard::from_bytes(value.value())?;
-            expirations.insert(key.value(), entry.expires_at)?;
+        let entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
+        let mut images = write_txn.open_table(IMAGES)?;
+        let mut last_hash = write_txn.open_table(LAST_HASH)?;
+
+        if expirations_missing || images_missing {
+            for item in entries.iter()? {
+                let (key, value) = item?;
+                let id = key.value();
+                let entry: Entry = postcard::from_bytes(value.value())?;
+                if expirations_missing {
+                    expirations.insert(id, entry.expires_at)?;
+                }
+                if images_missing && entry.kind == KIND_IMAGE {
+                    let size = fs::metadata(&entry.content)
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0);
+                    insert_image_meta(
+                        &mut images,
+                        id,
+                        ImageMeta {
+                            path: entry.content,
+                            size,
+                        },
+                    )?;
+                }
+            }
+        }
+
+        if need_last_hash_refresh {
+            refresh_last_hash(&entries, &entry_hashes, &mut last_hash)?;
         }
     }
     write_txn.commit()?;
@@ -265,18 +340,19 @@ fn ensure_expirations_table(db: &Database) -> Result<(), Box<dyn Error>> {
 
 /// Migrates databases created before entry IDs were widened from u16 to u64.
 fn migrate_legacy_entries(db: &Database) -> Result<(), Box<dyn Error>> {
-    let write_txn = db.begin_write()?;
-    let is_legacy = match write_txn.open_table(ENTRIES) {
-        Ok(_) => false,
-        Err(TableError::TableTypeMismatch(_)) => true,
-        Err(e) => return Err(e.into()),
+    let is_legacy = {
+        let read_txn = db.begin_read()?;
+        match read_txn.open_table(ENTRIES) {
+            Ok(_) | Err(TableError::TableDoesNotExist(_)) => false,
+            Err(TableError::TableTypeMismatch(_)) => true,
+            Err(e) => return Err(e.into()),
+        }
     };
-
     if !is_legacy {
-        write_txn.abort()?;
         return Ok(());
     }
 
+    let write_txn = db.begin_write()?;
     let entries: Vec<Entry> = {
         let table = write_txn.open_table(LEGACY_ENTRIES)?;
         let mut entries = Vec::new();
@@ -315,8 +391,7 @@ pub fn open_db_read_only(path: &Path) -> Result<Option<ReadOnlyDatabase>, Box<dy
         return Ok(None);
     }
 
-    let db = Database::builder()
-        .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+    let db = database_builder()
         .open_read_only(path)
         .map_err(|e| db_open_error(path, e))?;
 
@@ -324,8 +399,7 @@ pub fn open_db_read_only(path: &Path) -> Result<Option<ReadOnlyDatabase>, Box<dy
         drop(db);
         // Running the migration requires a writable handle.
         drop(open_db(path)?);
-        return Database::builder()
-            .set_concurrency_mode(ConcurrencyMode::MultiWriter)
+        return database_builder()
             .open_read_only(path)
             .map(Some)
             .map_err(|e| db_open_error(path, e));
@@ -363,12 +437,82 @@ fn unique_image_path(dir: &Path, ext: &str) -> PathBuf {
     dir.join(format!("{nanos}-{}-{seq}.{ext}", std::process::id()))
 }
 
+pub struct StagedImage {
+    final_path: PathBuf,
+    temp_path: PathBuf,
+    file: BufWriter<fs::File>,
+    hasher: ImageHasher,
+}
+
+impl StagedImage {
+    pub fn create(images_dir: &Path, ext: &str) -> io::Result<Self> {
+        fs::create_dir_all(images_dir)?;
+        let final_path = unique_image_path(images_dir, ext);
+        let mut temp_os = final_path.as_os_str().to_os_string();
+        temp_os.push(".part");
+        let temp_path = PathBuf::from(temp_os);
+        let file = fs::File::create(&temp_path)?;
+        Ok(Self {
+            final_path,
+            temp_path,
+            file: BufWriter::new(file),
+            hasher: ImageHasher::new(),
+        })
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_all(bytes)?;
+        self.hasher.write(bytes);
+        Ok(())
+    }
+
+    pub fn finish(mut self, db: &Database) -> Result<bool, Box<dyn Error>> {
+        self.file.flush()?;
+        let size = self.hasher.len();
+        let hash = self.hasher.finish();
+
+        if latest_hash(db)? == Some(hash) {
+            return Ok(false);
+        }
+
+        fs::rename(&self.temp_path, &self.final_path)?;
+        let path_string = self.final_path.to_string_lossy().into_owned();
+        let meta = ImageMeta {
+            path: path_string.clone(),
+            size,
+        };
+        match create_entry_kind(db, KIND_IMAGE, path_string, hash, Some(meta)) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                let _ = fs::remove_file(&self.final_path);
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&self.final_path);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for StagedImage {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp_path);
+    }
+}
+
 fn create_entry_kind(
     db: &Database,
     kind: &str,
     content: String,
     hash: u64,
+    image_meta: Option<ImageMeta>,
 ) -> Result<bool, Box<dyn Error>> {
+    // Fast path: avoid taking the write lock for consecutive duplicates.
+    if latest_hash(db)? == Some(hash) {
+        return Ok(false);
+    }
+
     let write_txn = db.begin_write()?;
 
     let inserted = {
@@ -405,6 +549,10 @@ fn create_entry_kind(
             expirations.insert(id, expires_at)?;
             entry_hashes.insert(id, hash)?;
             last_hash_table.insert(LAST_HASH_KEY, hash)?;
+            if let Some(meta) = image_meta {
+                let mut images = write_txn.open_table(IMAGES)?;
+                insert_image_meta(&mut images, id, meta)?;
+            }
             true
         }
     };
@@ -421,11 +569,18 @@ fn create_entry_kind(
 /// Creates a redb entry if `content` differs from the latest saved entry.
 /// Returns `true` if the entry was added.
 pub fn create_entry(db: &Database, content: &str) -> Result<bool, Box<dyn Error>> {
-    create_entry_kind(db, KIND_TEXT, content.to_owned(), content_hash(content))
+    create_entry_kind(
+        db,
+        KIND_TEXT,
+        content.to_owned(),
+        content_hash(content),
+        None,
+    )
 }
 
 /// Saves an image payload to `images_dir` and records it in the history.
 /// Returns `true` if the entry was added (duplicates of the latest entry are skipped).
+#[cfg(test)]
 pub fn create_image_entry(
     db: &Database,
     images_dir: &Path,
@@ -436,23 +591,9 @@ pub fn create_image_entry(
         return Ok(false);
     }
 
-    let hash = kind_bytes_hash(KIND_IMAGE, data);
-    fs::create_dir_all(images_dir)?;
-    let path = unique_image_path(images_dir, ext);
-    fs::write(&path, data)?;
-
-    let path_string = path.to_string_lossy().into_owned();
-    match create_entry_kind(db, KIND_IMAGE, path_string, hash) {
-        Ok(true) => Ok(true),
-        Ok(false) => {
-            let _ = fs::remove_file(&path);
-            Ok(false)
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&path);
-            Err(e)
-        }
-    }
+    let mut staged = StagedImage::create(images_dir, ext)?;
+    staged.write(data)?;
+    staged.finish(db)
 }
 
 /// Saves a list of copied file paths in the history.
@@ -463,17 +604,20 @@ pub fn create_files_entry(db: &Database, paths: &[String]) -> Result<bool, Box<d
 
     let content = serde_json::to_string(paths)?;
     let hash = kind_bytes_hash(KIND_FILES, content.as_bytes());
-    create_entry_kind(db, KIND_FILES, content, hash)
+    create_entry_kind(db, KIND_FILES, content, hash, None)
 }
 
-fn remove_entry_file(entry: &Entry) {
-    if entry.kind == KIND_IMAGE && !entry.content.is_empty() {
-        let _ = fs::remove_file(&entry.content);
+fn remove_image_file(path: &str) {
+    if !path.is_empty() {
+        let _ = fs::remove_file(path);
     }
 }
 
-fn take_entry(table: &mut Table<u64, &[u8]>, id: u64) -> Result<Option<Entry>, Box<dyn Error>> {
-    let Some(value) = table.remove(id)? else {
+fn take_image_meta(
+    images: &mut Table<u64, &[u8]>,
+    id: u64,
+) -> Result<Option<ImageMeta>, Box<dyn Error>> {
+    let Some(value) = images.remove(id)? else {
         return Ok(None);
     };
     Ok(Some(postcard::from_bytes(value.value())?))
@@ -484,24 +628,66 @@ fn take_entry(table: &mut Table<u64, &[u8]>, id: u64) -> Result<Option<Entry>, B
 /// removed entries are deleted as well.
 pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
     let now = get_timestamp();
+
+    // Cheap read-only check: skip the write transaction when nothing needs cleanup.
+    {
+        let read_txn = db.begin_read()?;
+        let expirations = match read_txn.open_table(EXPIRATIONS) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(CleanupStats::default()),
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut has_expired = false;
+        for item in expirations.iter()? {
+            let (_, expires_at) = item?;
+            if expires_at.value() <= now {
+                has_expired = true;
+                break;
+            }
+        }
+        let over_limit = expirations.len()? as usize > MAX_ENTRIES;
+        let over_quota = match read_txn.open_table(IMAGES) {
+            Ok(images) => {
+                let mut total: u64 = 0;
+                for item in images.iter()? {
+                    let (_, value) = item?;
+                    let meta: ImageMeta = postcard::from_bytes(value.value())?;
+                    total = total.saturating_add(meta.size);
+                    if total > MAX_IMAGE_TOTAL_BYTES {
+                        break;
+                    }
+                }
+                total > MAX_IMAGE_TOTAL_BYTES
+            }
+            Err(TableError::TableDoesNotExist(_)) => false,
+            Err(e) => return Err(e.into()),
+        };
+        if !has_expired && !over_limit && !over_quota {
+            return Ok(CleanupStats::default());
+        }
+    }
+
     let write_txn = db.begin_write()?;
     let mut stats = CleanupStats::default();
-    let mut removed_entries = Vec::new();
+    let mut removed_image_paths: Vec<String> = Vec::new();
 
     {
         let mut table = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
         let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let mut entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
+        let mut images = write_txn.open_table(IMAGES)?;
 
         {
             let expired = expirations.extract_if(.., |_, expires_at| expires_at <= now)?;
             for item in expired {
                 let (id, _) = item?;
                 let id = id.value();
-                if let Some(entry) = take_entry(&mut table, id)? {
-                    removed_entries.push(entry);
+                if let Some(meta) = take_image_meta(&mut images, id)? {
+                    removed_image_paths.push(meta.path);
                 }
+                table.remove(id)?;
                 entry_hashes.remove(id)?;
                 stats.expired_removed += 1;
             }
@@ -514,9 +700,10 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
                     break;
                 };
                 let id = id.value();
-                if let Some(entry) = take_entry(&mut table, id)? {
-                    removed_entries.push(entry);
+                if let Some(meta) = take_image_meta(&mut images, id)? {
+                    removed_image_paths.push(meta.path);
                 }
+                table.remove(id)?;
                 entry_hashes.remove(id)?;
                 stats.overflow_removed += 1;
             }
@@ -524,24 +711,23 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
 
         // Enforce the total image cache size limit by dropping the oldest images.
         let mut image_entries: Vec<(u64, u64)> = Vec::new();
-        for item in table.iter()? {
+        for item in images.iter()? {
             let (key, value) = item?;
-            let entry: Entry = postcard::from_bytes(value.value())?;
-            if entry.kind == KIND_IMAGE {
-                let size = fs::metadata(&entry.content).map(|m| m.len()).unwrap_or(0);
-                image_entries.push((key.value(), size));
-            }
+            let meta: ImageMeta = postcard::from_bytes(value.value())?;
+            image_entries.push((key.value(), meta.size));
         }
         let mut total_image_bytes: u64 = image_entries.iter().map(|(_, size)| *size).sum();
         for (id, size) in image_entries {
             if total_image_bytes <= MAX_IMAGE_TOTAL_BYTES {
                 break;
             }
-            if let Some(entry) = take_entry(&mut table, id)? {
-                removed_entries.push(entry);
-            }
+            let Some(meta) = take_image_meta(&mut images, id)? else {
+                continue;
+            };
+            table.remove(id)?;
             expirations.remove(id)?;
             entry_hashes.remove(id)?;
+            removed_image_paths.push(meta.path);
             total_image_bytes = total_image_bytes.saturating_sub(size);
             stats.quota_removed += 1;
         }
@@ -551,76 +737,103 @@ pub fn cleanup_entries(db: &Database) -> Result<CleanupStats, Box<dyn Error>> {
         }
     }
 
-    write_txn.commit()?;
-    for entry in removed_entries {
-        remove_entry_file(&entry);
+    if stats.total_removed() > 0 {
+        write_txn.commit()?;
+        for path in removed_image_paths {
+            remove_image_file(&path);
+        }
+    } else {
+        write_txn.abort()?;
     }
     Ok(stats)
 }
 
 pub fn delete_entry(db: &Database, id: u64) -> Result<bool, Box<dyn Error>> {
+    {
+        let read_txn = db.begin_read()?;
+        match read_txn.open_table(ENTRIES) {
+            Ok(table) => {
+                if table.get(id)?.is_none() {
+                    return Ok(false);
+                }
+            }
+            Err(TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+
     let write_txn = db.begin_write()?;
-    let removed_entry = {
+    let (removed, image_path) = {
         let mut table = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
         let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let mut entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
+        let mut images = write_txn.open_table(IMAGES)?;
         let was_last = table.last()?.map(|(key, _)| key.value()) == Some(id);
-        let removed = take_entry(&mut table, id)?;
-        if let Some(entry) = removed {
+        let removed = table.remove(id)?.is_some();
+        let mut image_path = None;
+        if removed {
             expirations.remove(id)?;
             entry_hashes.remove(id)?;
+            image_path = take_image_meta(&mut images, id)?.map(|meta| meta.path);
             if was_last {
                 refresh_last_hash(&table, &entry_hashes, &mut last_hash_table)?;
             }
-            Some(entry)
-        } else {
-            None
         }
+        (removed, image_path)
     };
 
-    match removed_entry {
-        Some(entry) => {
-            write_txn.commit()?;
-            remove_entry_file(&entry);
-            Ok(true)
+    if removed {
+        write_txn.commit()?;
+        if let Some(path) = image_path {
+            remove_image_file(&path);
         }
-        None => {
-            write_txn.abort()?;
-            Ok(false)
-        }
+        Ok(true)
+    } else {
+        write_txn.abort()?;
+        Ok(false)
     }
 }
 
 pub fn clear_entries(db: &Database) -> Result<usize, Box<dyn Error>> {
+    {
+        let read_txn = db.begin_read()?;
+        match read_txn.open_table(ENTRIES) {
+            Ok(table) if table.len()? == 0 => return Ok(0),
+            Ok(_) => {}
+            Err(TableError::TableDoesNotExist(_)) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        }
+    }
+
     let write_txn = db.begin_write()?;
-    let (removed, image_entries) = {
+    let (removed, image_paths) = {
         let mut table = write_txn.open_table(ENTRIES)?;
         let mut expirations = write_txn.open_table(EXPIRATIONS)?;
         let mut last_hash_table = write_txn.open_table(LAST_HASH)?;
         let mut entry_hashes = write_txn.open_table(ENTRY_HASHES)?;
+        let mut images = write_txn.open_table(IMAGES)?;
         let removed = table.len()? as usize;
-        let mut images = Vec::new();
+        let mut paths = Vec::new();
         if removed > 0 {
-            for item in table.iter()? {
+            for item in images.iter()? {
                 let (_, value) = item?;
-                let entry: Entry = postcard::from_bytes(value.value())?;
-                if entry.kind == KIND_IMAGE {
-                    images.push(entry);
-                }
+                let meta: ImageMeta = postcard::from_bytes(value.value())?;
+                paths.push(meta.path);
             }
             table.retain(|_, _| false)?;
             expirations.retain(|_, _| false)?;
             last_hash_table.retain(|_, _| false)?;
             entry_hashes.retain(|_, _| false)?;
+            images.retain(|_, _| false)?;
         }
-        (removed, images)
+        (removed, paths)
     };
 
     if removed > 0 {
         write_txn.commit()?;
-        for entry in image_entries {
-            remove_entry_file(&entry);
+        for path in image_paths {
+            remove_image_file(&path);
         }
     } else {
         write_txn.abort()?;
@@ -635,17 +848,27 @@ pub fn cleanup_orphan_images(db: &Database, images_dir: &Path) -> Result<usize, 
     let referenced: HashSet<PathBuf> = {
         let read_txn = db.begin_read()?;
         let mut paths = HashSet::new();
-        match read_txn.open_table(ENTRIES) {
+        match read_txn.open_table(IMAGES) {
             Ok(table) => {
                 for item in table.iter()? {
                     let (_, value) = item?;
-                    let entry: Entry = postcard::from_bytes(value.value())?;
-                    if entry.kind == KIND_IMAGE {
-                        paths.insert(PathBuf::from(entry.content));
-                    }
+                    let meta: ImageMeta = postcard::from_bytes(value.value())?;
+                    paths.insert(PathBuf::from(meta.path));
                 }
             }
-            Err(TableError::TableDoesNotExist(_)) => {}
+            Err(TableError::TableDoesNotExist(_)) => match read_txn.open_table(ENTRIES) {
+                Ok(table) => {
+                    for item in table.iter()? {
+                        let (_, value) = item?;
+                        let entry: Entry = postcard::from_bytes(value.value())?;
+                        if entry.kind == KIND_IMAGE {
+                            paths.insert(PathBuf::from(entry.content));
+                        }
+                    }
+                }
+                Err(TableError::TableDoesNotExist(_)) => {}
+                Err(e) => return Err(e.into()),
+            },
             Err(e) => return Err(e.into()),
         }
         paths
@@ -721,18 +944,20 @@ fn files_from_content(content: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(content).unwrap_or_default()
 }
 
-fn full_content(entry: &Entry) -> String {
-    match entry.kind.as_str() {
-        KIND_FILES => {
-            let paths = files_from_content(&entry.content);
-            if paths.is_empty() {
-                entry.content.clone()
-            } else {
-                paths.join("\n")
+fn write_full_content<W: Write>(out: &mut W, entry: &Entry) -> io::Result<()> {
+    if entry.kind == KIND_FILES {
+        let paths = files_from_content(&entry.content);
+        if !paths.is_empty() {
+            for (index, path) in paths.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b"\n")?;
+                }
+                out.write_all(path.as_bytes())?;
             }
+            return Ok(());
         }
-        _ => entry.content.clone(),
     }
+    out.write_all(entry.content.as_bytes())
 }
 
 fn entry_preview(entry: &Entry) -> String {
@@ -826,7 +1051,9 @@ pub fn get_entries_range(
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     for_each_entry_in_range(&table, start, end, |entry| {
-        writeln!(out, "{}::{}", entry.id, full_content(&entry))?;
+        write!(out, "{}::", entry.id)?;
+        write_full_content(&mut out, &entry)?;
+        out.write_all(b"\n")?;
         Ok(())
     })?;
     out.flush()?;
@@ -850,7 +1077,9 @@ pub fn get_entry_by_id(db: &ReadOnlyDatabase, id: u64) -> Result<bool, Box<dyn E
     let entry: Entry = postcard::from_bytes(value.value())?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    writeln!(out, "{}::{}", entry.id, full_content(&entry))?;
+    write!(out, "{}::", entry.id)?;
+    write_full_content(&mut out, &entry)?;
+    out.write_all(b"\n")?;
     out.flush()?;
 
     Ok(true)
@@ -873,10 +1102,22 @@ mod tests {
         {
             let mut table = write_txn.open_table(ENTRIES).unwrap();
             let mut expirations = write_txn.open_table(EXPIRATIONS).unwrap();
+            let mut images = write_txn.open_table(IMAGES).unwrap();
             for entry in entries {
                 let bytes = postcard::to_allocvec(entry).unwrap();
                 table.insert(entry.id, bytes.as_slice()).unwrap();
                 expirations.insert(entry.id, entry.expires_at).unwrap();
+                if entry.kind == KIND_IMAGE {
+                    let size = fs::metadata(&entry.content)
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0);
+                    let meta = ImageMeta {
+                        path: entry.content.clone(),
+                        size,
+                    };
+                    let meta_bytes = postcard::to_allocvec(&meta).unwrap();
+                    images.insert(entry.id, meta_bytes.as_slice()).unwrap();
+                }
             }
         }
         write_txn.commit().unwrap();
@@ -1149,6 +1390,56 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_noop_preserves_entries() {
+        let path = temp_db_path("cleanup-noop");
+        let db = open_db(&path).unwrap();
+        assert!(create_entry(&db, "keep").unwrap());
+
+        let stats = cleanup_entries(&db).unwrap();
+        assert_eq!(stats.total_removed(), 0);
+        assert_eq!(remaining_ids(&db), vec![1]);
+
+        drop(db);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn migrates_image_metadata_index_for_existing_image_entries() {
+        let path = temp_db_path("image-metadata-migration");
+        let images = temp_images_dir("image-metadata-migration");
+        fs::create_dir_all(&images).unwrap();
+        let image_path = images.join("existing.png");
+        fs::write(&image_path, b"\x89PNG\r\n\x1a\npayload").unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        {
+            let db = Database::create(&path).unwrap();
+            let write_txn = db.begin_write().unwrap();
+            {
+                let mut table = write_txn.open_table(ENTRIES).unwrap();
+                let entry = Entry {
+                    id: 1,
+                    kind: String::from(KIND_IMAGE),
+                    content: image_path.to_string_lossy().into_owned(),
+                    expires_at,
+                };
+                let bytes = postcard::to_allocvec(&entry).unwrap();
+                table.insert(entry.id, bytes.as_slice()).unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let db = open_db(&path).unwrap();
+        assert_eq!(cleanup_orphan_images(&db, &images).unwrap(), 0);
+        assert!(image_path.exists());
+        assert!(delete_entry(&db, 1).unwrap());
+        assert!(!image_path.exists());
+
+        drop(db);
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir_all(images);
+    }
+
+    #[test]
     fn removes_expired_entries() {
         let path = temp_db_path("expired");
         let db = Database::create(&path).unwrap();
@@ -1336,7 +1627,9 @@ mod tests {
         let (_, value) = table.iter().unwrap().next().unwrap().unwrap();
         let entry: Entry = postcard::from_bytes(value.value()).unwrap();
         assert_eq!(entry.kind, KIND_FILES);
-        assert_eq!(full_content(&entry), paths.join("\n"));
+        let mut content = Vec::new();
+        write_full_content(&mut content, &entry).unwrap();
+        assert_eq!(String::from_utf8(content).unwrap(), paths.join("\n"));
         assert_eq!(
             entry_preview(&entry),
             "[Files] (2): /tmp/a b.txt, /tmp/файл"
