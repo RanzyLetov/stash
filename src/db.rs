@@ -8,6 +8,7 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -499,13 +500,16 @@ pub fn get_all_entries(db: &ReadOnlyDatabase) -> Result<usize, Box<dyn Error>> {
         Err(e) => return Err(e.into()),
     };
 
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
     let mut count = 0;
     for item in table.iter()?.rev() {
         let (_, value) = item?;
         let entry: Entry = postcard::from_bytes(value.value())?;
-        println!("{}\t{}", entry.id, preview_oneline(&entry.content));
+        writeln!(out, "{}\t{}", entry.id, preview_oneline(&entry.content))?;
         count += 1;
     }
+    out.flush()?;
 
     Ok(count)
 }
@@ -525,11 +529,14 @@ pub fn get_entries_range(
         Err(e) => return Err(e.into()),
     };
 
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
     for item in table.iter()?.rev().skip(start).take(end - start) {
         let (_, value) = item?;
         let entry: Entry = postcard::from_bytes(value.value())?;
-        println!("{}::{}", entry.id, entry.content);
+        writeln!(out, "{}::{}", entry.id, entry.content)?;
     }
+    out.flush()?;
 
     Ok(())
 }
@@ -548,7 +555,10 @@ pub fn get_entry_by_id(db: &ReadOnlyDatabase, id: u64) -> Result<bool, Box<dyn E
         return Ok(false);
     };
     let entry: Entry = postcard::from_bytes(value.value())?;
-    println!("{}::{}", entry.id, entry.content);
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    writeln!(out, "{}::{}", entry.id, entry.content)?;
+    out.flush()?;
 
     Ok(true)
 }
