@@ -1,0 +1,25 @@
+name: Notify macOS repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/stash-core/**"
+      - "crates/stash-app/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger macos core update
+        env:
+          TOKEN: ${{ secrets.MACOS_REPO_TOKEN }}
+        if: ${{ env.TOKEN != '' }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/RanzyLetov/stash-macos/dispatches \
+            -d '{"event_type":"core-updated"}'
