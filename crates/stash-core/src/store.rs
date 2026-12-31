@@ -1006,7 +1006,10 @@ fn write_entry_line<W: Write>(out: &mut W, entry: &Entry) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
-fn entry_preview(entry: &Entry) -> String {
+/// Builds a display-friendly preview for an entry: files are shown as a
+/// comma-separated path list and other kinds use the raw content, normalized
+/// to a single truncated line.
+pub fn entry_preview(entry: &Entry) -> String {
     match entry.kind.as_str() {
         KIND_IMAGE => preview_oneline(&entry.content),
         KIND_FILES => {
@@ -1155,33 +1158,52 @@ fn for_each_filtered_entry(
     Ok(())
 }
 
-/// Prints entries by indices in the half-open range [start, end) (start included,
+/// Returns entries by indices in the half-open range [start, end) (start included,
 /// end excluded). Indexing is 0-based and follows the same newest-first order as
-/// `--list`: e.g. `--get 0 20` prints the 20 newest entries.
+/// `--list`: e.g. indices 0..20 are the 20 newest entries.
+pub fn list_entries_range(
+    db: &ReadOnlyDatabase,
+    start: usize,
+    end: usize,
+    filter: KindFilter,
+) -> Result<Vec<Entry>, Box<dyn Error>> {
+    let mut entries = Vec::new();
+    if start >= end {
+        return Ok(entries);
+    }
+    if filter.is_all() {
+        let read_txn = db.begin_read()?;
+        let table = match read_txn.open_table(ENTRIES) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(entries),
+            Err(e) => return Err(e.into()),
+        };
+        for_each_entry_in_range(&table, start, end, |entry| {
+            entries.push(entry);
+            Ok(())
+        })?;
+    } else {
+        for_each_filtered_entry(db, filter, start, end, |entry| {
+            entries.push(entry);
+            Ok(())
+        })?;
+    }
+    Ok(entries)
+}
+
+/// Prints entries by indices in the half-open range [start, end) (start included,
+/// end excluded) in the same format and order as `--get`.
 pub fn get_entries_range(
     db: &ReadOnlyDatabase,
     start: usize,
     end: usize,
     filter: KindFilter,
 ) -> Result<(), Box<dyn Error>> {
+    let entries = list_entries_range(db, start, end, filter)?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    if filter.is_all() {
-        let read_txn = db.begin_read()?;
-        let table = match read_txn.open_table(ENTRIES) {
-            Ok(table) => table,
-            Err(TableError::TableDoesNotExist(_)) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        for_each_entry_in_range(&table, start, end, |entry| {
-            write_entry_line(&mut out, &entry)?;
-            Ok(())
-        })?;
-    } else {
-        for_each_filtered_entry(db, filter, start, end, |entry| {
-            write_entry_line(&mut out, &entry)?;
-            Ok(())
-        })?;
+    for entry in entries {
+        write_entry_line(&mut out, &entry)?;
     }
     out.flush()?;
 
@@ -1620,6 +1642,56 @@ mod tests {
 
         drop(table);
         drop(read_txn);
+        drop(reader);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn list_entries_range_pages_newest_first_and_applies_filter() {
+        let path = temp_db_path("list-range");
+        let db = open_db(&path).unwrap();
+        let expires_at = get_timestamp() + 100_000;
+        insert_entries(
+            &db,
+            &[
+                make_kind_entry(1, KIND_TEXT, expires_at),
+                make_kind_entry(2, KIND_IMAGE, expires_at),
+                make_kind_entry(3, KIND_FILES, expires_at),
+                make_kind_entry(4, KIND_TEXT, expires_at),
+                make_kind_entry(5, KIND_IMAGE, expires_at),
+                make_kind_entry(6, KIND_FILES, expires_at),
+            ],
+        );
+        drop(db);
+
+        let reader = open_db_read_only(&path).unwrap().unwrap();
+        let ids = |entries: Vec<Entry>| entries.into_iter().map(|e| e.id).collect::<Vec<_>>();
+
+        let page = list_entries_range(&reader, 0, 4, KindFilter::ALL).unwrap();
+        assert_eq!(ids(page), vec![6, 5, 4, 3]);
+
+        let page = list_entries_range(&reader, 4, 10, KindFilter::ALL).unwrap();
+        assert_eq!(ids(page), vec![2, 1]);
+
+        assert!(
+            list_entries_range(&reader, 6, 10, KindFilter::ALL)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            list_entries_range(&reader, 3, 3, KindFilter::ALL)
+                .unwrap()
+                .is_empty()
+        );
+
+        let files_images = KindFilter::parse("files,images").unwrap();
+        let page = list_entries_range(&reader, 1, 4, files_images).unwrap();
+        assert_eq!(ids(page), vec![5, 3, 2]);
+
+        let text = KindFilter::parse("text").unwrap();
+        let page = list_entries_range(&reader, 0, 2, text).unwrap();
+        assert_eq!(ids(page), vec![4, 1]);
+
         drop(reader);
         let _ = fs::remove_file(path);
     }
