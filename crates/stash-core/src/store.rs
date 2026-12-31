@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
-use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufWriter, Write};
@@ -141,46 +140,6 @@ impl KindFilter {
     fn matches_kind(self, kind: &str) -> bool {
         self.matches_code(kind_code(kind))
     }
-}
-
-/// Returns the user's cache directory following the XDG Base Directory spec:
-/// `$XDG_CACHE_HOME` if set to an absolute path, otherwise `$HOME/.cache`.
-/// Falls back to the system temporary directory if neither is available.
-fn cache_dir() -> PathBuf {
-    cache_dir_from(
-        std::env::var_os("XDG_CACHE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        &std::env::temp_dir(),
-    )
-}
-
-fn cache_dir_from(
-    xdg_cache_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-    fallback: &Path,
-) -> PathBuf {
-    if let Some(xdg) = xdg_cache_home.filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(xdg);
-        if path.is_absolute() {
-            return path;
-        }
-    }
-
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".cache");
-    }
-
-    fallback.to_path_buf()
-}
-
-/// Returns the database path regardless of the current working directory.
-pub fn db_path() -> PathBuf {
-    cache_dir().join("stash").join("clipboard.redb")
-}
-
-/// Directory where clipboard images/screenshots are stored.
-pub fn images_dir() -> PathBuf {
-    cache_dir().join("stash").join("images")
 }
 
 fn db_error(path: &Path, err: impl std::fmt::Display) -> Box<dyn Error> {
@@ -1322,32 +1281,6 @@ mod tests {
             content,
             expires_at,
         }
-    }
-
-    #[test]
-    fn cache_dir_prefers_absolute_xdg_cache_home() {
-        let path = cache_dir_from(
-            Some(OsStr::new("/tmp/custom-cache")),
-            Some(OsStr::new("/home/alice")),
-            Path::new("/tmp"),
-        );
-        assert_eq!(path, PathBuf::from("/tmp/custom-cache"));
-    }
-
-    #[test]
-    fn cache_dir_ignores_relative_xdg_and_uses_home() {
-        let path = cache_dir_from(
-            Some(OsStr::new("relative/cache")),
-            Some(OsStr::new("/home/alice")),
-            Path::new("/tmp"),
-        );
-        assert_eq!(path, PathBuf::from("/home/alice/.cache"));
-    }
-
-    #[test]
-    fn cache_dir_falls_back_to_temp_dir() {
-        let path = cache_dir_from(None, None, Path::new("/tmp"));
-        assert_eq!(path, PathBuf::from("/tmp"));
     }
 
     #[test]

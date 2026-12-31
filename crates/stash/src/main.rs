@@ -1,6 +1,4 @@
-mod cli;
-mod db;
-mod wayland;
+mod platform;
 
 use std::env;
 use std::process::ExitCode;
@@ -8,7 +6,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
 
-    match cli::parse(&args).and_then(cli::run) {
+    match stash_app::parse(&args)
+        .and_then(|command| stash_app::run(command, &platform::LinuxPlatform))
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("Error: {err}");

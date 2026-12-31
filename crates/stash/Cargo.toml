@@ -1,0 +1,14 @@
+[package]
+name = "stash"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["backend-wayland"]
+backend-wayland = ["dep:stash-wayland"]
+
+[dependencies]
+stash-core.workspace = true
+stash-app.workspace = true
+stash-wayland = { workspace = true, optional = true }
+signal-hook.workspace = true

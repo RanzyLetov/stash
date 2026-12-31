@@ -1,5 +1,16 @@
-use crate::{db, wayland};
+use stash_core::Paths;
+use stash_core::backend::{CancelToken, ClipboardBackend};
+use stash_core::ingest::{IngestOutcome, SkipReason};
+use stash_core::{store as db, watch};
 use std::error::Error;
+use std::sync::Arc;
+
+/// Platform services supplied by the binary that links the shared CLI.
+pub trait Platform {
+    fn paths(&self) -> Paths;
+    fn backend(&self) -> Box<dyn ClipboardBackend>;
+    fn install_signal_cancel(&self, token: Arc<dyn CancelToken>) -> Result<(), Box<dyn Error>>;
+}
 
 pub enum Command {
     Watch,
@@ -68,11 +79,11 @@ fn parse_kind_option(args: &[String], usage_line: &str) -> Result<db::KindFilter
     }
 }
 
-pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
+pub fn run(command: Command, platform: &dyn Platform) -> Result<(), Box<dyn Error>> {
     match command {
         Command::Watch => {
-            let path = db::db_path();
-            let db = db::open_db(&path)?;
+            let paths = platform.paths();
+            let db = db::open_db(&paths.db)?;
 
             let cleanup = db::cleanup_entries(&db)?;
             if cleanup.total_removed() > 0 {
@@ -85,15 +96,24 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
                 );
             }
 
-            let orphan_images = db::cleanup_orphan_images(&db, &db::images_dir())?;
+            let orphan_images = db::cleanup_orphan_images(&db, &paths.images_dir)?;
             if orphan_images > 0 {
                 println!("Removed {orphan_images} orphaned image file(s)");
             }
 
-            wayland::watch_clipboard(&db, &path)?;
+            let backend = platform.backend();
+            let mut session = backend.start()?;
+            platform.install_signal_cancel(session.cancel_token())?;
+            println!(
+                "Watching the {}... Press Ctrl+C to stop. Database: {}",
+                backend.name(),
+                paths.db.display()
+            );
+            watch::watch_events(session.as_mut(), &db, &paths.images_dir, print_outcome)?;
+            println!("Watcher stopped.");
         }
         Command::List { filter } => {
-            let path = db::db_path();
+            let path = platform.paths().db;
             if let Some(db) = db::open_db_read_only(&path)? {
                 let count = db::get_all_entries(&db, filter)?;
                 if count == 0 {
@@ -108,7 +128,7 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Get { start, end, filter } => {
-            let path = db::db_path();
+            let path = platform.paths().db;
             if let Some(db) = db::open_db_read_only(&path)? {
                 db::get_entries_range(&db, start, end, filter)?;
             } else {
@@ -116,7 +136,7 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::GetById { id } => {
-            let path = db::db_path();
+            let path = platform.paths().db;
             if let Some(db) = db::open_db_read_only(&path)? {
                 if !db::get_entry_by_id(&db, id)? {
                     eprintln!("Entry id={id} not found");
@@ -126,7 +146,7 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Delete { id } => {
-            let path = db::db_path();
+            let path = platform.paths().db;
             if !path.exists() {
                 eprintln!("Database has not been created yet: {}", path.display());
                 return Ok(());
@@ -139,7 +159,7 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Clear => {
-            let path = db::db_path();
+            let path = platform.paths().db;
             if !path.exists() {
                 eprintln!("Database has not been created yet: {}", path.display());
                 return Ok(());
@@ -154,9 +174,33 @@ pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn print_outcome(outcome: &IngestOutcome) {
+    match outcome {
+        IngestOutcome::SavedText { bytes } => println!("Saved text entry ({bytes} bytes)"),
+        IngestOutcome::SavedFiles { files } => {
+            println!("Saved file list entry ({files} file(s))");
+        }
+        IngestOutcome::SavedImage { bytes } => println!("Saved image entry ({bytes} bytes)"),
+        IngestOutcome::Duplicate | IngestOutcome::Ignored => {}
+        IngestOutcome::Skipped(SkipReason::EntryTooLarge { limit }) => {
+            eprintln!("Skipped clipboard entry: exceeds maximum size of {limit} bytes");
+        }
+        IngestOutcome::Skipped(SkipReason::ImageTooLarge { limit }) => {
+            eprintln!("Skipped image entry: exceeds maximum size of {limit} bytes");
+        }
+        IngestOutcome::Skipped(SkipReason::InvalidImage { format }) => {
+            eprintln!(
+                "Skipped image entry: payload does not match '{}'",
+                format.mime()
+            );
+        }
+        IngestOutcome::Failed(message) => eprintln!("{message}"),
+    }
+}
+
 fn usage() -> &'static str {
     "Usage:\n  \
-     stash --daemon              watch the Wayland clipboard and save text, files, and images\n  \
+     stash --daemon              watch the clipboard and save text, files, and images\n  \
      stash --list [--kind <text|files|images>]                list saved entries\n  \
      stash --get <start> <end> [--kind <text|files|images>]   print entries with indices in [start, end)\n  \
      stash --get-id <id>         print the entry with the given id\n  \

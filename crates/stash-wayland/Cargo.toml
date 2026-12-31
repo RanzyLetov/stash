@@ -1,0 +1,8 @@
+[package]
+name = "stash-wayland"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+stash-core.workspace = true
+wl-clipboard-rs.workspace = true

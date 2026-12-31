@@ -1,0 +1,7 @@
+[package]
+name = "stash-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+stash-core.workspace = true

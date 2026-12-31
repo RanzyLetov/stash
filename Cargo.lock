@@ -400,11 +400,34 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stash"
 version = "0.1.0"
 dependencies = [
+ "signal-hook",
+ "stash-app",
+ "stash-core",
+ "stash-wayland",
+]
+
+[[package]]
+name = "stash-app"
+version = "0.1.0"
+dependencies = [
+ "stash-core",
+]
+
+[[package]]
+name = "stash-core"
+version = "0.1.0"
+dependencies = [
  "postcard",
  "redb",
  "serde",
  "serde_json",
- "signal-hook",
+]
+
+[[package]]
+name = "stash-wayland"
+version = "0.1.0"
+dependencies = [
+ "stash-core",
  "wl-clipboard-rs",
 ]
 
